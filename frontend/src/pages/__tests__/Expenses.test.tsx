@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
-import { api } from '@/api/client';
+import { api, ApiError } from '@/api/client';
+import { useGroupRealtime, type GroupRealtimeEvent } from '@/hooks/use-realtime';
 import { receiptApi } from '@/api/receipts';
 import NewExpense from '../NewExpense';
 import EditExpense from '../EditExpense';
@@ -15,7 +16,7 @@ vi.mock('@/api/client', () => ({
     createExpense: vi.fn(),
     updateExpense: vi.fn(),
   },
-  ApiError: class ApiError extends Error {},
+  ApiError: class ApiError extends Error { constructor(message: string, public status: number) { super(message); } },
 }));
 
 vi.mock('@/api/receipts', async (importOriginal) => {
@@ -23,12 +24,24 @@ vi.mock('@/api/receipts', async (importOriginal) => {
   return { ...original, receiptApi: { list: vi.fn(), upload: vi.fn(), download: vi.fn(), remove: vi.fn() } };
 });
 
+vi.mock('@/hooks/use-realtime', () => ({ useGroupRealtime: vi.fn() }));
+
 vi.mock('@/hooks/use-auth', () => ({ useAuth: () => ({ user: { id: 2, name: 'Ben' } }) }));
 vi.mock('@/components/layout/Navbar', () => ({ default: () => null }));
 
 const members = [{ id: 1, name: 'Alice' }, { id: 2, name: 'Ben' }, { id: 3, name: 'Cara' }];
 function group(multiCurrency = false) {
   return { group: { name: 'Trip', base_currency: 'EUR', multi_currency: multiCurrency }, members, balances: [], debts: [] };
+}
+
+function savedExpense(description = 'Hotel', revision = 1) {
+  return { expense: { group_id: 1, revision, description, amount: 12, paid_by: 2, split_method: 'equal', currency: 'EUR' },
+    splits: [{ user_id: 1, amount: 6 }, { user_id: 2, amount: 6 }] };
+}
+
+function emitRealtime(event: GroupRealtimeEvent) {
+  const callback = vi.mocked(useGroupRealtime).mock.calls.slice(-1)[0][2];
+  act(() => callback?.(event));
 }
 
 function renderExpense(edit = false) {
@@ -51,6 +64,8 @@ async function fillBasics(amount = '10') {
 describe('Expense forms', () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    localStorage.setItem('token', 'test-token');
+    vi.mocked(useGroupRealtime).mockReturnValue({ connectionStatus: 'connected', onlineMembers: [] });
     vi.mocked(api.getGroup).mockResolvedValue(group());
     vi.mocked(api.getCategories).mockResolvedValue({ categories: [] });
     vi.mocked(api.getCurrencies).mockResolvedValue({ currencies: [{ code: 'EUR', rate: 1 }, { code: 'USD', rate: 0.8 }] });
@@ -58,7 +73,7 @@ describe('Expense forms', () => {
     vi.mocked(receiptApi.list).mockResolvedValue({ receipts: [] });
     vi.mocked(api.updateExpense).mockResolvedValue({ expense: {}, splits: [] });
   });
-  afterEach(cleanup);
+  afterEach(() => { cleanup(); localStorage.clear(); });
 
   it('defaults to the signed-in payer and preserves selected participants when payer changes', async () => {
     renderExpense();
@@ -110,7 +125,7 @@ describe('Expense forms', () => {
 
   it('shows a recoverable edit load error instead of spinning forever', async () => {
     vi.mocked(api.getExpense).mockRejectedValueOnce(new Error('offline')).mockResolvedValue({
-      expense: { group_id: 1, description: 'Hotel', amount: 12, paid_by: 1, split_method: 'equal', currency: 'EUR' },
+      expense: { group_id: 1, revision: 1, description: 'Hotel', amount: 12, paid_by: 1, split_method: 'equal', currency: 'EUR' },
       splits: [{ user_id: 1, amount: 12 }],
     });
     renderExpense(true);
@@ -122,7 +137,7 @@ describe('Expense forms', () => {
   it('retains the original exchange rate when editing an existing foreign-currency expense', async () => {
     vi.mocked(api.getGroup).mockResolvedValue(group(true));
     vi.mocked(api.getExpense).mockResolvedValue({
-      expense: { group_id: 1, description: 'Hotel', amount: 20, paid_by: 2, split_method: 'custom', currency: 'USD', fx_rate: 1.2 },
+      expense: { group_id: 1, revision: 1, description: 'Hotel', amount: 20, paid_by: 2, split_method: 'custom', currency: 'USD', fx_rate: 1.2 },
       splits: [{ user_id: 1, amount: 20 }],
     });
     renderExpense(true);
@@ -145,7 +160,7 @@ describe('Expense forms', () => {
 
   it('preserves original split order and leftover cent when editing', async () => {
     vi.mocked(api.getExpense).mockResolvedValue({
-      expense: { group_id: 1, description: 'Dinner', amount: 10, paid_by: 2, split_method: 'equal', currency: 'EUR' },
+      expense: { group_id: 1, revision: 1, description: 'Dinner', amount: 10, paid_by: 2, split_method: 'equal', currency: 'EUR' },
       splits: [{ user_id: 3, amount: 3.34 }, { user_id: 1, amount: 3.33 }, { user_id: 2, amount: 3.33 }],
     });
     renderExpense(true);
@@ -186,7 +201,7 @@ describe('Expense forms', () => {
 
   it('loads and preserves multiple payer contributions when editing', async () => {
     vi.mocked(api.getExpense).mockResolvedValue({
-      expense: { group_id: 1, description: 'Hotel', amount: 12, paid_by: 3, split_method: 'equal', currency: 'EUR', payers: [
+      expense: { group_id: 1, revision: 1, description: 'Hotel', amount: 12, paid_by: 3, split_method: 'equal', currency: 'EUR', payers: [
         { user_id: 3, name: 'Cara', amount: 5 }, { user_id: 1, name: 'Alice', amount: 7 },
       ] },
       splits: [{ user_id: 1, amount: 6 }, { user_id: 2, amount: 6 }],
@@ -209,7 +224,7 @@ describe('Expense forms', () => {
   it('attaches staged receipts after creating the expense and never resubmits expenses if upload fails', async () => {
     vi.mocked(receiptApi.upload).mockRejectedValueOnce(new Error('Network error'));
     vi.mocked(api.getExpense).mockResolvedValue({
-      expense: { group_id: 1, description: 'Dinner', amount: 10, paid_by: 2, split_method: 'equal', currency: 'EUR' },
+      expense: { group_id: 1, revision: 1, description: 'Dinner', amount: 10, paid_by: 2, split_method: 'equal', currency: 'EUR' },
       splits: [{ user_id: 1, amount: 10 }],
     });
     renderExpense();
@@ -226,7 +241,7 @@ describe('Expense forms', () => {
 
   it('does not silently discard selected receipts when saving changes', async () => {
     vi.mocked(api.getExpense).mockResolvedValue({
-      expense: { group_id: 1, description: 'Dinner', amount: 10, paid_by: 2, split_method: 'equal', currency: 'EUR' },
+      expense: { group_id: 1, revision: 1, description: 'Dinner', amount: 10, paid_by: 2, split_method: 'equal', currency: 'EUR' },
       splits: [{ user_id: 1, amount: 10 }],
     });
     renderExpense(true);
@@ -237,6 +252,106 @@ describe('Expense forms', () => {
     expect(screen.getByText(/upload or remove the selected receipts/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Remove Dinner.pdf' }));
     expect(screen.getByRole('button', { name: 'Save Changes' })).toBeEnabled();
+  });
+
+  it('advertises adding activity without exposing draft values', async () => {
+    renderExpense();
+    await fillBasics();
+    expect(useGroupRealtime).toHaveBeenLastCalledWith(1, 'test-token', expect.any(Function), { kind: 'adding_expense' });
+  });
+
+  it('warns about another member editing the same expense', async () => {
+    vi.mocked(useGroupRealtime).mockReturnValue({ connectionStatus: 'connected', onlineMembers: [
+      { userId: 2, name: 'Ben', activities: [{ kind: 'editing_expense', transactionId: 8 }] },
+      { userId: 1, name: 'Alice', activities: [{ kind: 'editing_expense', transactionId: 8 }] },
+      { userId: 3, name: 'Cara', activities: [{ kind: 'editing_expense', transactionId: 99 }] },
+    ] });
+    vi.mocked(api.getExpense).mockResolvedValue(savedExpense());
+    renderExpense(true);
+    expect(await screen.findByText('Alice is also editing this expense.')).toBeInTheDocument();
+    expect(useGroupRealtime).toHaveBeenLastCalledWith(1, 'test-token', expect.any(Function), { kind: 'editing_expense', transactionId: 8 });
+  });
+
+  it('preserves a stale draft and requires explicit confirmation before loading latest revision', async () => {
+    vi.mocked(api.getExpense).mockResolvedValueOnce(savedExpense('Hotel', 3)).mockResolvedValue(savedExpense('Latest hotel', 4));
+    renderExpense(true);
+    const description = await screen.findByLabelText(/description/i);
+    fireEvent.change(description, { target: { value: 'My draft' } });
+    emitRealtime({ type: 'expense_updated', data: { expenseId: 99 } });
+    expect(screen.getByRole('button', { name: 'Save Changes' })).toBeEnabled();
+    emitRealtime({ type: 'expense_updated', data: { expenseId: 8 } });
+    expect(screen.getByRole('alert')).toHaveTextContent(/changed since you opened/i);
+    expect(description).toHaveValue('My draft');
+    expect(screen.getByRole('button', { name: 'Save Changes' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Reload latest' }));
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Keep draft' }));
+    expect(api.getExpense).toHaveBeenCalledTimes(1);
+    expect(description).toHaveValue('My draft');
+    fireEvent.click(screen.getByRole('button', { name: 'Reload latest' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Discard and reload' }));
+    await waitFor(() => expect(screen.getByLabelText(/description/i)).toHaveValue('Latest hotel'));
+    expect(screen.getByRole('button', { name: 'Save Changes' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(api.updateExpense).toHaveBeenCalledWith(8, expect.objectContaining({ expectedRevision: 4 })));
+  });
+
+  it('keeps the stale draft visible if an explicitly requested reload fails', async () => {
+    vi.mocked(api.getExpense).mockResolvedValueOnce(savedExpense('Hotel', 3)).mockRejectedValue(new Error('Offline'));
+    renderExpense(true);
+    const description = await screen.findByLabelText(/description/i);
+    fireEvent.change(description, { target: { value: 'Draft still here' } });
+    emitRealtime({ type: 'expense_updated', data: { expenseId: 8 } });
+    fireEvent.click(screen.getByRole('button', { name: 'Reload latest' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Discard and reload' }));
+    expect(await screen.findByText(/could not load the latest expense/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/description/i)).toHaveValue('Draft still here');
+    expect(screen.getByRole('button', { name: 'Save Changes' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Reload latest' })).toBeEnabled();
+  });
+
+  it('blocks a save if the server does not provide a valid edit revision', async () => {
+    vi.mocked(api.getExpense).mockResolvedValue(savedExpense('Hotel', 0));
+    renderExpense(true);
+    expect(await screen.findByRole('alert')).toHaveTextContent(/couldn.t load this expense/i);
+    expect(screen.queryByRole('button', { name: 'Save Changes' })).not.toBeInTheDocument();
+  });
+
+  it('blocks saving a deleted expense without clearing the draft', async () => {
+    vi.mocked(api.getExpense).mockResolvedValue(savedExpense());
+    renderExpense(true);
+    const description = await screen.findByLabelText(/description/i);
+    fireEvent.change(description, { target: { value: 'Unsaved update' } });
+    emitRealtime({ type: 'expense_deleted', data: { expenseId: 8 } });
+    expect(screen.getByRole('alert')).toHaveTextContent(/expense was removed/i);
+    expect(description).toHaveValue('Unsaved update');
+    expect(screen.getByRole('button', { name: 'Save Changes' })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: 'Reload latest' })).not.toBeInTheDocument();
+  });
+
+  it('handles server revision conflicts without overwriting the current form', async () => {
+    vi.mocked(api.getExpense).mockResolvedValue(savedExpense('Hotel', 5));
+    vi.mocked(api.updateExpense).mockRejectedValueOnce(new ApiError('Conflict', 409));
+    renderExpense(true);
+    const description = await screen.findByLabelText(/description/i);
+    fireEvent.change(description, { target: { value: 'My changes' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/changed since you opened/i));
+    expect(description).toHaveValue('My changes');
+    expect(api.updateExpense).toHaveBeenCalledWith(8, expect.objectContaining({ expectedRevision: 5 }));
+    expect(screen.getByRole('button', { name: 'Save Changes' })).toBeDisabled();
+    expect(api.updateExpense).toHaveBeenCalledTimes(1);
+  });
+
+  it('rechecks revision after reconnect without replacing the open draft', async () => {
+    vi.mocked(api.getExpense).mockResolvedValueOnce(savedExpense('Hotel', 1)).mockResolvedValue(savedExpense('Other changes', 2));
+    renderExpense(true);
+    const description = await screen.findByLabelText(/description/i);
+    fireEvent.change(description, { target: { value: 'Draft retained' } });
+    emitRealtime({ type: 'reconnected', data: {} });
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(/changed since you opened/i));
+    expect(description).toHaveValue('Draft retained');
+    expect(screen.getByRole('button', { name: 'Save Changes' })).toBeDisabled();
   });
 
   it('shows the actual equal amounts including the extra cent', async () => {

@@ -1,0 +1,9 @@
+# Live group collaboration and conflict-safe edits
+
+Base: merged feature roadmap (`00f0f99`). Extend the existing authenticated group WebSocket endpoint, not a second transport. Presence is scoped to currently open groups and only shows member identity and activity type (adding, editing, deleting expenses and recording, editing, deleting settlements). Do not transmit unsaved descriptions, notes or monetary amounts. Saved transactions still refresh the group instantly.
+
+- **Presence server**: membership-checked subscriptions, trusted names, aggregate one user across tabs, activity snapshots, heartbeat and disconnect cleanup, validated activity types, no database-persisted presence. Existing deployment runs a single backend instance.
+- **Client**: extend the group realtime hook with presence/status and declarative activity. A snapshot only changes the roster; committed ledger events refresh transactions/balances. Reconnect refreshes potentially missed committed events. No presence connection means unavailable rather than falsely showing nobody online.
+- **Group detail and forms**: show online members and when others are editing/adding/removing expenses or settlements; specific record indicators; preserve draft fields when another member commits changes. Accessible delete confirmation and stale data feedback.
+- **Concurrency**: add transaction revisions in migration 011; compare expected revision atomically on update/delete, return 409 on conflict and retain unsaved form with explicit reload option. Old clients remain compatible; all writes increment revisions.
+- **Verification**: backend/React tests, start two separate authenticated Chromium contexts for real group presence, editing, save and deletion, assert no stale overwrite and no fake online status after disconnect. Full build and regression test suite before opening PR.

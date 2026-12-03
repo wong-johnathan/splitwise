@@ -117,7 +117,7 @@ describe('expense updates and reads', () => {
   const existing = {
     id: 10, group_id: 5, description: 'Dinner', paid_by: 1, amount: '10.00',
     currency: 'EUR', amount_in_base: '10.00', fx_rate: '1', base_currency: 'EUR',
-    multi_currency: false, expense_date: '2026-12-03', split_method: 'equal',
+    multi_currency: false, expense_date: '2026-12-03', split_method: 'equal', revision: 1,
   };
   const oldPayerRows = [
     { expense_id: 10, user_id: 1, name: 'Alice', amount: '6', base_amount: '6' },
@@ -135,7 +135,7 @@ describe('expense updates and reads', () => {
 
   function mockUpdateTransaction(payerRows: typeof oldPayerRows) {
     const clientQuery = jest.fn().mockImplementation(async (sql: string, _params?: any[]) => {
-      if (sql.includes('UPDATE expenses')) return { rows: [{ ...existing, description: 'Edited' }] };
+      if (sql.includes('UPDATE expenses')) return { rows: [{ ...existing, description: 'Edited', revision: 2 }] };
       if (sql.includes('FROM expense_splits es') && !sql.includes('converted_payers')) return { rows: [] };
       if (sql.includes('FROM converted_payers cp')) return { rows: payerRows };
       return { rows: [] };

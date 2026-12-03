@@ -45,7 +45,7 @@ Start the disposable E2E backend with `ENABLE_TEST_AUTH=true` (disabled by defau
 
 **Backend request flow:** Express routes (`routes/`) → middleware (`middleware/auth.ts` for JWT, `middleware/validate.ts` for Zod) → raw SQL via `pg` pool (`db/pool.ts`). No ORM.
 
-**Frontend data flow:** Pages (`pages/`) call `api/client.ts` (fetch wrapper with JWT from localStorage) → backend REST API. Auth state lives in a React context (`hooks/use-auth.tsx`). Real-time updates via WebSocket (`hooks/use-realtime.ts` → `backend/services/websocket.ts`).
+**Frontend data flow:** Pages (`pages/`) call `api/client.ts` (fetch wrapper with JWT from localStorage) → backend REST API. Auth state lives in a React context (`hooks/use-auth.tsx`). Real-time updates and group-scoped presence via WebSocket (`hooks/use-realtime.ts` → `backend/services/websocket.ts`). One member may have multiple tabs; presence aggregates activities. Only committed transaction events trigger ledger refreshes. Presence is in-memory per backend instance (the existing single-backend deployment), and heartbeat cleans up disconnected clients. Expense/payment updates and deletes accept `expectedRevision` to reject stale writes.
 
 **Key domain logic:**
 - `backend/services/balance.ts` — greedy debt simplification algorithm that minimizes settlement transactions

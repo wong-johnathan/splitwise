@@ -103,6 +103,7 @@ Click **Settle Up** → select a debt → record the payment. A preview shows th
 - In **Group Settings**, the owner can create a revocable invitation link that expires after seven days. Recipients sign in and explicitly choose to join. The owner can also archive or restore a group; archive preserves its history and balances, revokes its invitation and pauses its recurring schedules. Archived groups appear in the dashboard's Archived view.
 - **Recurring expenses**: choose an existing expense as a snapshot, a weekly/monthly/yearly cadence and the next date. The server generates due copies automatically, preserving selected participants, payer contributions and the recorded FX rate. Pause, reschedule or delete a schedule without deleting its generated expenses. Dates are UTC; resume an overdue or archived schedule with a new future date to avoid backdated copies.
 - Switch **System / Light / Dark** from the navigation. The preference is stored on your device.
+- **Live collaboration** shows which group members are online and their current activity (adding, editing or removing expenses and recording/editing/removing settlements). Only activity labels are shared, not unfinished amounts or notes. Committed transactions update other members immediately; revision checks prevent a stale editor or deletion from silently overwriting a newer record.
 
 ---
 
@@ -282,7 +283,7 @@ Key tables:
 ## Future Ideas
 
 - [x] Google OAuth
-- [x] Real-time updates via WebSockets
+- [x] Real-time updates, member presence, and conflict-safe edits via WebSockets
 - [x] Receipt photo/PDF attachments
 - [x] Recurring expenses (rent, subscriptions)
 - [x] Spending breakdown charts

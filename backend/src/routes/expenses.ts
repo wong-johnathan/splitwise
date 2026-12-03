@@ -6,6 +6,7 @@ import { logActivity } from '../services/activity-log';
 import { expensePayers, expenseSplits, positiveMoneyCents, transactionCurrency, TransactionValidationError } from '../services/transaction-amounts';
 
 import { getExpensePayers, writeExpensePayers } from '../services/expense-payers';
+import { parseExpectedRevision, checkExpectedRevision, TransactionConflictError } from '../services/transaction-revisions';
 
 const router = Router();
 router.use(requireAuth);
@@ -177,6 +178,7 @@ router.get('/', async (req: AuthRequest, res) => {
 
     const payments = paymentResult.rows.map((p: any) => ({
       id: p.id,
+      revision: p.revision,
       group_id: p.group_id,
       type: 'payment',
       description: `${p.from_name} paid ${p.to_name}`,
@@ -278,6 +280,7 @@ router.put('/:id', async (req: AuthRequest, res) => {
     }
 
     const { description, amount, paidBy, payers, splitMethod, splits, memberIds, date, categoryId, currency, fxRate } = req.body;
+    const expectedRevision = parseExpectedRevision(req.body.expectedRevision);
 
     if (!description || !amount) {
       return res.status(400).json({ error: 'description and amount are required' });
@@ -300,6 +303,8 @@ router.put('/:id', async (req: AuthRequest, res) => {
       return res.status(404).json({ error: 'Expense not found or not authorized' });
     }
 
+    const observedRevision = existing.rows[0].revision;
+    checkExpectedRevision('expense', expectedRevision, observedRevision);
     const groupId = existing.rows[0].group_id;
     const expenseDate = date || existing.rows[0].expense_date;
     const method = splitMethod || 'equal';
@@ -326,14 +331,17 @@ router.put('/:id', async (req: AuthRequest, res) => {
     try {
       await client.query('BEGIN');
 
-      // 1. Update the expense row
+      // Compare-and-swap while taking the row's write lock. Concurrent updates
+      // or deletes cannot replace payers/splits based on an obsolete snapshot,
+      // even when an older client omitted expectedRevision.
       const updateResult = await client.query(
         `UPDATE expenses
          SET description = $1, amount = $2, paid_by = $3, split_method = $4, expense_date = $5, category_id = $6,
-             currency = $7, amount_in_base = $8, fx_rate = $9
-         WHERE id = $10 RETURNING *`,
-        [description, numAmount, payerId, method, expenseDate, selectedCategory, expenseCurrency, amountInBase, rate, expenseId]
+             currency = $7, amount_in_base = $8, fx_rate = $9, revision = revision + 1
+         WHERE id = $10 AND group_id = $11 AND revision = $12 RETURNING *`,
+        [description, numAmount, payerId, method, expenseDate, selectedCategory, expenseCurrency, amountInBase, rate, expenseId, groupId, observedRevision]
       );
+      if (!updateResult.rows.length) throw new TransactionConflictError('expense');
 
       // 2. Replace payer contributions and splits in the same transaction
       await client.query('DELETE FROM expense_payers WHERE expense_id = $1', [expenseId]);
@@ -396,6 +404,7 @@ router.put('/:id', async (req: AuthRequest, res) => {
       client.release();
     }
   } catch (err) {
+    if (err instanceof TransactionConflictError) return res.status(409).json({ error: err.message });
     if (err instanceof TransactionValidationError) return res.status(400).json({ error: err.message });
     console.error('Update expense error:', err);
     res.status(500).json({ error: 'Internal server error' });
@@ -410,6 +419,8 @@ router.delete('/:id', async (req: AuthRequest, res) => {
       return res.status(400).json({ error: 'Invalid expense ID' });
     }
 
+    const expectedRevision = parseExpectedRevision(req.query.expectedRevision, true);
+
     // Fetch expense data for group membership check and activity logging
     const expenseData = await query(
       'SELECT e.*, gm.user_id AS member_check FROM expenses e JOIN group_members gm ON gm.group_id = e.group_id AND gm.user_id = $2 WHERE e.id = $1',
@@ -420,15 +431,14 @@ router.delete('/:id', async (req: AuthRequest, res) => {
     }
     const expense = expenseData.rows[0];
     const groupId = expense.group_id;
+    checkExpectedRevision('expense', expectedRevision, expense.revision);
 
     const result = await query(
-      'DELETE FROM expenses WHERE id = $1 RETURNING id',
-      [expenseId]
+      'DELETE FROM expenses WHERE id = $1 AND group_id = $2 AND revision = $3 RETURNING id',
+      [expenseId, groupId, expense.revision]
     );
 
-    if (result.rows.length === 0) {
-      return res.status(404).json({ error: 'Expense not found or not authorized' });
-    }
+    if (result.rows.length === 0) throw new TransactionConflictError('expense');
 
     res.json({ message: 'Expense deleted' });
 
@@ -444,6 +454,8 @@ router.delete('/:id', async (req: AuthRequest, res) => {
       metadata: { description: expense.description, amount: expAmount },
     }).catch(console.error);
   } catch (err) {
+    if (err instanceof TransactionConflictError) return res.status(409).json({ error: err.message });
+    if (err instanceof TransactionValidationError) return res.status(400).json({ error: err.message });
     console.error('Delete expense error:', err);
     res.status(500).json({ error: 'Internal server error' });
   }

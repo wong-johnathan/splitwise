@@ -4,6 +4,7 @@ import { requireAuth, AuthRequest } from '../middleware/auth';
 import { broadcastToGroup } from '../services/websocket';
 import { logActivity } from '../services/activity-log';
 import { positiveMoneyCents, transactionCurrency, TransactionValidationError } from '../services/transaction-amounts';
+import { parseExpectedRevision, checkExpectedRevision, TransactionConflictError } from '../services/transaction-revisions';
 
 const router = Router();
 router.use(requireAuth);
@@ -113,28 +114,26 @@ router.delete('/:id', async (req: AuthRequest, res) => {
       return res.status(400).json({ error: 'Invalid payment ID' });
     }
 
-    // Get the group_id before deleting (needed for broadcast)
-    const getGroup = await query('SELECT p.group_id FROM payments p JOIN group_members gm ON gm.group_id = p.group_id AND gm.user_id = $2 WHERE p.id = $1', [paymentId, req.userId]);
-    if (getGroup.rows.length === 0) {
-      return res.status(404).json({ error: 'Payment not found' });
-    }
-    const groupId = getGroup.rows[0].group_id;
-
-    // Fetch full payment data for activity logging
+    const expectedRevision = parseExpectedRevision(req.query.expectedRevision, true);
+    // Read the current record and logging details from the member's group.
     const paymentData = await query(
-      'SELECT p.*, fu.name AS from_name, tu.name AS to_name FROM payments p JOIN users fu ON fu.id = p.from_user JOIN users tu ON tu.id = p.to_user WHERE p.id = $1',
-      [paymentId]
+      `SELECT p.*, fu.name AS from_name, tu.name AS to_name
+       FROM payments p JOIN group_members gm ON gm.group_id = p.group_id AND gm.user_id = $2
+       JOIN users fu ON fu.id = p.from_user JOIN users tu ON tu.id = p.to_user
+       WHERE p.id = $1`,
+      [paymentId, req.userId]
     );
+    if (paymentData.rows.length === 0) return res.status(404).json({ error: 'Payment not found' });
     const payment = paymentData.rows[0];
+    const groupId = payment.group_id;
+    checkExpectedRevision('payment', expectedRevision, payment.revision);
 
     const result = await query(
-      'DELETE FROM payments WHERE id = $1 RETURNING id',
-      [paymentId]
+      'DELETE FROM payments WHERE id = $1 AND group_id = $2 AND revision = $3 RETURNING id',
+      [paymentId, groupId, payment.revision]
     );
 
-    if (result.rows.length === 0) {
-      return res.status(404).json({ error: 'Payment not found or not authorized' });
-    }
+    if (!result.rows.length) throw new TransactionConflictError('payment');
 
     res.json({ message: 'Payment deleted' });
 
@@ -149,6 +148,8 @@ router.delete('/:id', async (req: AuthRequest, res) => {
       metadata: { fromUser: payment.from_user, toUser: payment.to_user, amount: parseFloat(payment.amount) },
     }).catch(console.error);
   } catch (err) {
+    if (err instanceof TransactionConflictError) return res.status(409).json({ error: err.message });
+    if (err instanceof TransactionValidationError) return res.status(400).json({ error: err.message });
     console.error('Delete payment error:', err);
     res.status(500).json({ error: 'Internal server error' });
   }
@@ -163,6 +164,7 @@ router.put('/:id', async (req: AuthRequest, res) => {
     }
 
     const { amount, note, date, currency, fxRate } = req.body;
+    const expectedRevision = parseExpectedRevision(req.body.expectedRevision);
 
     // Verify payment exists and user is involved
     const existing = await query(
@@ -182,6 +184,7 @@ router.put('/:id', async (req: AuthRequest, res) => {
 
     const payment = existing.rows[0];
     const groupId = payment.group_id;
+    checkExpectedRevision('payment', expectedRevision, payment.revision);
 
     const numCents = positiveMoneyCents(amount ?? payment.amount);
     const numAmount = numCents / 100;
@@ -192,9 +195,11 @@ router.put('/:id', async (req: AuthRequest, res) => {
     );
 
     const result = await query(
-      `UPDATE payments SET amount = $1, note = $2, date = $3, currency = $4, amount_in_base = $5, fx_rate = $6 WHERE id = $7 RETURNING *`,
-      [numAmount, updatedNote, updatedDate, paymentCurrency, amountInBase, rate, paymentId]
+      `UPDATE payments SET amount = $1, note = $2, date = $3, currency = $4, amount_in_base = $5, fx_rate = $6, revision = revision + 1
+       WHERE id = $7 AND group_id = $8 AND revision = $9 RETURNING *`,
+      [numAmount, updatedNote, updatedDate, paymentCurrency, amountInBase, rate, paymentId, groupId, payment.revision]
     );
+    if (!result.rows.length) throw new TransactionConflictError('payment');
 
     const updated = result.rows[0];
     updated.amount = parseFloat(updated.amount);
@@ -219,6 +224,7 @@ router.put('/:id', async (req: AuthRequest, res) => {
       metadata: { old: { amount: parseFloat(payment.amount) }, new: { amount: numAmount } },
     }).catch(console.error);
   } catch (err) {
+    if (err instanceof TransactionConflictError) return res.status(409).json({ error: err.message });
     if (err instanceof TransactionValidationError) return res.status(400).json({ error: err.message });
     console.error('Update payment error:', err);
     res.status(500).json({ error: 'Internal server error' });
