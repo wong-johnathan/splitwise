@@ -3,8 +3,14 @@ import { cleanup, fireEvent, render, screen, within } from '@testing-library/rea
 import { MemoryRouter } from 'react-router-dom';
 import { api } from '@/api/client';
 import Dashboard from '../Dashboard';
+import { ThemeProvider } from '@/hooks/use-theme';
+import { remindersApi, REMINDERS_CHANGED_EVENT } from '@/api/reminders';
 
 vi.mock('@/api/client', () => ({ api: { getGroups: vi.fn() } }));
+vi.mock('@/api/reminders', () => ({
+  remindersApi: { getUnreadCount: vi.fn() },
+  REMINDERS_CHANGED_EVENT: 'spliteasy:reminders-changed',
+}));
 vi.mock('@/hooks/use-auth', () => ({
   useAuth: () => ({ user: { id: 1, name: 'Alex Tan' }, logout: vi.fn() }),
 }));
@@ -19,7 +25,7 @@ const groups = [
 function renderDashboard() {
   return render(
     <MemoryRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
-      <Dashboard />
+      <ThemeProvider><Dashboard /></ThemeProvider>
     </MemoryRouter>
   );
 }
@@ -28,6 +34,7 @@ describe('Dashboard', () => {
   beforeEach(() => {
     vi.resetAllMocks();
     vi.mocked(api.getGroups).mockResolvedValue({ groups });
+    vi.mocked(remindersApi.getUnreadCount).mockResolvedValue({ unreadCount: 0 });
   });
 
   afterEach(cleanup);
@@ -72,6 +79,22 @@ describe('Dashboard', () => {
     expect(screen.queryByRole('link', { name: /New York/ })).not.toBeInTheDocument();
   });
 
+  it('separates archived groups without hiding their outstanding balances', async () => {
+    vi.mocked(api.getGroups).mockResolvedValueOnce({
+      groups: [...groups, { id: 5, name: 'Past Trip', member_count: '2', base_currency: 'SGD', balance: -10, archived_at: '2026-03-01T10:00:00Z' }],
+    });
+    renderDashboard();
+    expect(await screen.findByRole('link', { name: /Bali trip/ })).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /Past Trip/ })).not.toBeInTheDocument();
+    expect(within(screen.getByRole('region', { name: 'SGD balances' })).getByText('S$40.00')).toBeInTheDocument();
+    expect(screen.getByText(/balances across active and archived groups/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Archived (1)' }));
+    expect(screen.getByRole('link', { name: /Past Trip/ })).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /Bali trip/ })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Active (4)' }));
+    expect(screen.getByRole('link', { name: /Bali trip/ })).toBeInTheDocument();
+  });
+
   it('shows a retriable error instead of claiming there are no groups', async () => {
     vi.mocked(api.getGroups).mockRejectedValueOnce(new Error('Network error'));
     renderDashboard();
@@ -79,6 +102,14 @@ describe('Dashboard', () => {
     expect(screen.queryByText('No groups yet')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByRole('link', { name: /Bali trip/ })).toBeInTheDocument();
+  });
+
+  it('refreshes the reminder count when the inbox changes', async () => {
+    vi.mocked(remindersApi.getUnreadCount).mockResolvedValueOnce({ unreadCount: 3 });
+    renderDashboard();
+    expect(await screen.findByRole('link', { name: 'Reminders, 3 unread' })).toHaveAttribute('href', '/reminders');
+    window.dispatchEvent(new Event(REMINDERS_CHANGED_EVENT));
+    expect(await screen.findByRole('link', { name: /^Reminders$/ })).toBeInTheDocument();
   });
 
   it('keeps the first-group action available in an empty dashboard', async () => {

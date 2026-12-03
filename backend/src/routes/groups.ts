@@ -89,7 +89,10 @@ router.get('/:id', async (req: AuthRequest, res) => {
     }
 
     // Get group
-    const groupResult = await query('SELECT * FROM groups WHERE id = $1', [groupId]);
+    const groupResult = await query(
+      'SELECT g.* FROM groups g JOIN group_members gm ON gm.group_id = g.id WHERE g.id = $1 AND gm.user_id = $2',
+      [groupId, req.userId]
+    );
     if (groupResult.rows.length === 0) {
       return res.status(404).json({ error: 'Group not found' });
     }
@@ -155,7 +158,7 @@ router.post('/:id/members', async (req: AuthRequest, res) => {
       return res.status(400).json({ error: 'userId is required' });
     }
 
-    const groupResult = await query('SELECT id FROM groups WHERE id = $1', [groupId]);
+    const groupResult = await query('SELECT id, archived_at FROM groups WHERE id = $1', [groupId]);
     if (groupResult.rows.length === 0) {
       return res.status(404).json({ error: 'Group not found' });
     }
@@ -166,6 +169,9 @@ router.post('/:id/members', async (req: AuthRequest, res) => {
     );
     if (memberCheck.rows.length === 0) {
       return res.status(403).json({ error: 'Not a member of this group' });
+    }
+    if (groupResult.rows[0].archived_at) {
+      return res.status(400).json({ error: 'Restore this group before adding members.' });
     }
 
     const userResult = await query(

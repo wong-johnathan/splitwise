@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { ArrowLeft, CheckCircle2, Receipt, AlertCircle } from 'lucide-react';
 import { api, ApiError } from '@/api/client';
+import { receiptApi } from '@/api/receipts';
+import ReceiptFilePicker from './ReceiptFilePicker';
+import ReceiptAttachments from './ReceiptAttachments';
 import { useAuth } from '@/hooks/use-auth';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -41,6 +44,8 @@ const methods: { id: SplitMethod; label: string; description: string }[] = [
 export default function ExpenseForm({ groupId, expenseId }: Props) {
   const { user } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
+  const receiptNotice = typeof location.state?.receiptNotice === 'string' ? location.state.receiptNotice : '';
   const isEdit = expenseId !== undefined;
   const title = isEdit ? 'Edit Expense' : 'Add Expense';
   const groupUrl = Number.isInteger(groupId) && groupId > 0 ? `/groups/${groupId}` : '/dashboard';
@@ -53,6 +58,13 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
   const [description, setDescription] = useState('');
   const [amount, setAmount] = useState('');
   const [paidBy, setPaidBy] = useState<number | ''>('');
+  const [payerMode, setPayerMode] = useState<'single' | 'multiple'>('single');
+  const [payerAmounts, setPayerAmounts] = useState<Record<number, string>>({});
+  const [payerOrder, setPayerOrder] = useState<number[]>([]);
+  const [hasMultipleDraft, setHasMultipleDraft] = useState(false);
+  const [stagedReceipts, setStagedReceipts] = useState<File[]>([]);
+  const [attachmentBusy, setAttachmentBusy] = useState(false);
+  const [attachmentPending, setAttachmentPending] = useState(false);
   const [splitMethod, setSplitMethod] = useState<SplitMethod>('equal');
   const [checkedMembers, setCheckedMembers] = useState<Set<number>>(new Set());
   const [customSplits, setCustomSplits] = useState<Record<number, string>>({});
@@ -97,7 +109,12 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
           if (Number(exp.group_id) !== groupId) throw new Error('Expense is not in this group.');
           setDescription(exp.description);
           setAmount(String(exp.amount));
-          setPaidBy(exp.paid_by);
+          const savedPayers: { user_id: number; amount: number }[] = expenseData.payers || exp.payers || [];
+          setPaidBy(savedPayers[0]?.user_id ?? exp.paid_by);
+          setPayerMode(savedPayers.length > 1 ? 'multiple' : 'single');
+          setHasMultipleDraft(savedPayers.length > 1);
+          setPayerAmounts(Object.fromEntries(savedPayers.map((payer) => [payer.user_id, String(payer.amount)])));
+          setPayerOrder(savedPayers.map((payer) => payer.user_id));
           setSplitMethod(exp.split_method || 'equal');
           setCategoryId(exp.category_id || '');
           if (exp.expense_date) setDate(toLocalDatetimeString(new Date(exp.expense_date)));
@@ -174,8 +191,18 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
     || (splitMethod === 'percentage' && validPercentValues && percentTotal === 10_000)
     || (splitMethod === 'custom' && validCustomValues && customTotal === totalCents));
   const validDate = date !== '' && Number.isFinite(new Date(date).getTime());
-  const validPayer = members.some((member) => member.id === paidBy);
-  const canSubmit = description.trim() !== '' && validAmount && validPayer && validDate && validSplit && fxRate !== null;
+  const payerMemberIds = [...new Set([...payerOrder, ...members.map((member) => member.id)])].filter((id) => memberById.has(id));
+  const contributions = payerMemberIds.map((id) => ({ userId: id, cents: decimalCents(payerAmounts[id] || '0') }));
+  const positiveContributions = contributions.filter((contribution) => (contribution.cents || 0) > 0);
+  const payerTotal = contributions.reduce((sum, contribution) => sum + (contribution.cents || 0), 0);
+  const validContributionValues = contributions.every((contribution) => contribution.cents !== null);
+  const validPayer = payerMode === 'single' ? members.some((member) => member.id === paidBy)
+    : positiveContributions.length >= 2 && validContributionValues && payerTotal === totalCents;
+  const payers = payerMode === 'single'
+    ? [{ userId: Number(paidBy), amount: totalCents / 100 }]
+    : positiveContributions.map((contribution) => ({ userId: contribution.userId, amount: contribution.cents! / 100 }));
+  const payerIds = new Set(payers.map((payer) => payer.userId));
+  const canSubmit = description.trim() !== '' && validAmount && validPayer && validDate && validSplit && fxRate !== null && !attachmentBusy && !attachmentPending;
   const shares = splitMethod === 'equal' ? equalShares(totalCents, selected.length)
     : splitMethod === 'custom' ? customCents.map((c) => c || 0)
     : validPercentValues && percentTotal === 10_000
@@ -203,7 +230,8 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
         description: description.trim(),
         amount: totalCents / 100,
         splitMethod,
-        paidBy: Number(paidBy),
+        paidBy: payers[0].userId,
+        payers,
         memberIds: selected.map((member) => member.id),
         date: toUtcIsoString(date),
         categoryId: categoryId || undefined,
@@ -215,8 +243,28 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
           ...(splitMethod === 'percentage' ? { percentage: (percentPoints[i] || 0) / 100 } : {}),
         })),
       };
-      if (isEdit) await api.updateExpense(expenseId!, payload);
-      else await api.createExpense({ groupId, ...payload });
+      if (isEdit) {
+        await api.updateExpense(expenseId!, payload);
+      } else {
+        // Create the ledger entry exactly once. Receipt failures must never
+        // leave a form that can create a second copy on retry.
+        const created = await api.createExpense({ groupId, ...payload });
+        const newExpenseId = Number(created.expense.id);
+        if (stagedReceipts.length > 0 && Number.isInteger(newExpenseId) && newExpenseId > 0) {
+          const failed: string[] = [];
+          for (const file of stagedReceipts) {
+            try { await receiptApi.upload(newExpenseId, file); }
+            catch { failed.push(file.name); }
+          }
+          if (failed.length > 0) {
+            navigate(`${groupUrl}/expenses/${newExpenseId}/edit`, {
+              replace: true,
+              state: { receiptNotice: `Expense saved, but these receipts could not be uploaded: ${failed.join(', ')}. Select them again below to retry; the expense has already been recorded.` },
+            });
+            return;
+          }
+        }
+      }
       navigate(groupUrl);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : `Failed to ${isEdit ? 'update' : 'create'} expense. Please try again.`);
@@ -242,6 +290,13 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
   } else splitMessage = 'Expense fully allocated';
 
   const splitComplete = validAmount && validSplit;
+  let payerMessage = 'Payment fully accounted for';
+  if (!validAmount) payerMessage = 'Enter the expense amount first.';
+  else if (!validContributionValues) payerMessage = 'Use non-negative amounts with up to 2 decimal places.';
+  else if (payerTotal < totalCents) payerMessage = `${formatMoney(totalCents - payerTotal)} remaining to account for`;
+  else if (payerTotal > totalCents) payerMessage = `${formatMoney(payerTotal - totalCents)} over the expense amount`;
+  else if (positiveContributions.length < 2) payerMessage = 'Enter amounts for at least two payers, or choose one person.';
+
 
   return (
     <div className="min-h-screen bg-gray-50">
@@ -270,6 +325,7 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
             </CardHeader>
             <CardContent className="p-4 sm:p-6">
               <form onSubmit={handleSubmit} className="space-y-5">
+                {receiptNotice && <p role="status" className="p-3 rounded-md bg-amber-50 border border-amber-200 text-sm text-amber-900 break-words">{receiptNotice}</p>}
                 {error && <div role="alert" className="p-3 text-sm text-red-700 bg-red-50 rounded-md border border-red-200">{error}</div>}
                 <fieldset disabled={submitting} className="min-w-0 space-y-5">
                   <div className="space-y-2">
@@ -315,21 +371,70 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
                     </div>
                   )}
                   <CategoryPicker categories={categories} selectedId={categoryId} onSelect={setCategoryId} />
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    <div className="space-y-2 min-w-0">
-                      <Label htmlFor="expense-payer">Paid by *</Label>
-                      <select id="expense-payer" className={selectClassName} value={paidBy}
-                        onChange={(e) => setPaidBy(e.target.value ? Number(e.target.value) : '')} required>
-                        <option value="">Select who paid…</option>
-                        {members.map((member) => <option key={member.id} value={member.id}>{member.name}{member.id === user?.id ? ' (you)' : ''}</option>)}
-                      </select>
+                  <section aria-label="Who paid" className="space-y-3">
+                    {members.length > 1 && (
+                      <>
+                        <div className="flex items-center justify-between gap-2 flex-wrap">
+                          <h2 className="text-sm font-medium">Who paid?</h2>
+                          <div role="group" aria-label="Payer mode" className="inline-flex gap-1.5">
+                            <Button type="button" size="sm" variant={payerMode === 'single' ? 'default' : 'outline'} aria-pressed={payerMode === 'single'}
+                              onClick={() => {
+                                if (payerMode === 'multiple' && positiveContributions.length > 0) setPaidBy(positiveContributions[0].userId);
+                                setPayerMode('single');
+                              }}>One person</Button>
+                            <Button type="button" size="sm" variant={payerMode === 'multiple' ? 'default' : 'outline'} aria-pressed={payerMode === 'multiple'}
+                              onClick={() => {
+                                if (payerMode === 'single' && !hasMultipleDraft) {
+                                  setHasMultipleDraft(true);
+                                  setPayerOrder(paidBy ? [paidBy] : []);
+                                  setPayerAmounts(paidBy && validAmount ? { [paidBy]: (totalCents / 100).toFixed(2) } : {});
+                                }
+                                setPayerMode('multiple');
+                              }}>Multiple people</Button>
+                          </div>
+                        </div>
+                        {payerMode === 'multiple' && (
+                          <section aria-label="Payment contributions" className="border rounded-lg bg-slate-50 p-3 space-y-3">
+                            <div><h3 className="text-sm font-semibold">Payment contributions</h3>
+                              <p className="text-xs text-slate-500 mt-1">Enter how much each person actually paid. Leave non-payers blank.</p></div>
+                            {members.map((member) => (
+                              <div key={member.id} className="flex items-center gap-2 text-sm">
+                                <Label className="flex-1 min-w-0 break-words font-normal" htmlFor={`payer-amount-${member.id}`}>{member.name}<span className="sr-only"> paid amount</span></Label>
+                                <span className="text-slate-500 shrink-0" aria-hidden="true">{getCurrencySymbol(currency)}</span>
+                                <Input id={`payer-amount-${member.id}`} type="number" inputMode="decimal" step="0.01" min="0" max={MAX_EXPENSE_AMOUNT}
+                                  className="w-28 h-10 text-right tabular-nums" placeholder="0.00" value={payerAmounts[member.id] || ''}
+                                  aria-invalid={decimalCents(payerAmounts[member.id] || '0') === null}
+                                  onChange={(event) => setPayerAmounts((previous) => ({ ...previous, [member.id]: event.target.value }))} />
+                              </div>
+                            ))}
+                            <div className="border-t pt-3 space-y-2 text-sm" aria-live="polite">
+                              <p className="flex justify-between gap-2 font-semibold"><span>Paid by {positiveContributions.length} people</span><span className="tabular-nums text-right">{formatMoney(payerTotal)} / {formatMoney(totalCents)}</span></p>
+                              <p className={`flex items-start gap-1.5 text-xs font-medium ${validPayer && validAmount ? 'text-emerald-700' : 'text-amber-800'}`}>
+                                {validPayer && validAmount ? <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" /> : <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />}{payerMessage}
+                              </p>
+                            </div>
+                          </section>
+                        )}
+                      </>
+                    )}
+                    <div className={payerMode === 'single' ? 'grid grid-cols-1 sm:grid-cols-2 gap-4' : ''}>
+                      {payerMode === 'single' && (
+                        <div className="space-y-2 min-w-0">
+                          <Label htmlFor="expense-payer">Paid by *</Label>
+                          <select id="expense-payer" className={selectClassName} value={paidBy}
+                            onChange={(e) => setPaidBy(e.target.value ? Number(e.target.value) : '')} required>
+                            <option value="">Select who paid…</option>
+                            {members.map((member) => <option key={member.id} value={member.id}>{member.name}{member.id === user?.id ? ' (you)' : ''}</option>)}
+                          </select>
+                        </div>
+                      )}
+                      <div className="space-y-2 min-w-0">
+                        <Label htmlFor="expense-date">Date &amp; time *</Label>
+                        <Input id="expense-date" className="min-w-0" type="datetime-local" required value={date} onChange={(e) => setDate(e.target.value)} aria-invalid={!validDate} />
+                        <p className={`text-xs ${validDate ? 'text-slate-500' : 'text-red-700'}`}>{validDate ? 'In your local time zone.' : 'Select a valid date and time.'}</p>
+                      </div>
                     </div>
-                    <div className="space-y-2 min-w-0">
-                      <Label htmlFor="expense-date">Date &amp; time *</Label>
-                      <Input id="expense-date" className="min-w-0" type="datetime-local" required value={date} onChange={(e) => setDate(e.target.value)} aria-invalid={!validDate} />
-                      <p className={`text-xs ${validDate ? 'text-slate-500' : 'text-red-700'}`}>{validDate ? 'In your local time zone.' : 'Select a valid date and time.'}</p>
-                    </div>
-                  </div>
+                  </section>
                   <section aria-labelledby="split-heading" className="border-t pt-5 space-y-4">
                     <div>
                       <h2 id="split-heading" className="text-base font-semibold">Split this expense</h2>
@@ -349,7 +454,7 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
                           <label key={member.id} className="flex items-center gap-3 py-3 px-3 text-sm cursor-pointer hover:bg-slate-50 min-h-11">
                             <input type="checkbox" checked={checkedMembers.has(member.id)} onChange={() => toggleMember(member.id)} className="h-4 w-4 shrink-0 rounded" />
                             <span className="flex-1 min-w-0 break-words">{member.name}{member.id === user?.id ? ' (you)' : ''}</span>
-                            {member.id === paidBy && <span className="text-xs rounded-full border bg-slate-100 text-slate-700 px-2 py-1 shrink-0">Paid</span>}
+                            {payerIds.has(member.id) && <span className="text-xs rounded-full border bg-slate-100 text-slate-700 px-2 py-1 shrink-0">Paid</span>}
                           </label>
                         ))}
                         {members.length === 0 && <p className="p-3 text-sm text-red-700">This group has no members.</p>}
@@ -412,9 +517,18 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
                       </div>
                     </section>
                   </section>
+                  {isEdit ? (
+                    <ReceiptAttachments expenseId={expenseId!} disabled={submitting} onBusyChange={setAttachmentBusy} onPendingChange={setAttachmentPending} />
+                  ) : (
+                    <section aria-label="Receipt attachments" className="border-t pt-5 space-y-2">
+                      <ReceiptFilePicker files={stagedReceipts} onChange={setStagedReceipts} disabled={submitting} />
+                      <p className="text-xs text-slate-500">Receipts upload after the expense is saved and are shared with group members.</p>
+                    </section>
+                  )}
+                  {attachmentPending && <p className="text-xs text-amber-800">Upload or remove the selected receipts before saving expense changes.</p>}
                   <div className="action-row pt-2">
                     <Button type="submit" disabled={!canSubmit || submitting}>{submitting ? (isEdit ? 'Saving…' : 'Adding…') : (isEdit ? 'Save Changes' : 'Add Expense')}</Button>
-                    <Button type="button" variant="outline" onClick={() => navigate(groupUrl)}>Cancel</Button>
+                    <Button type="button" variant="outline" disabled={attachmentBusy} onClick={() => navigate(groupUrl)}>Cancel</Button>
                   </div>
                 </fieldset>
               </form>

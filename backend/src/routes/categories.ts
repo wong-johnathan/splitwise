@@ -41,6 +41,14 @@ router.get('/', async (req: AuthRequest, res) => {
       return res.status(400).json({ error: 'groupId query parameter is required' });
     }
 
+    const memberCheck = await query(
+      'SELECT 1 FROM group_members WHERE group_id = $1 AND user_id = $2',
+      [groupId, req.userId]
+    );
+    if (memberCheck.rows.length === 0) {
+      return res.status(403).json({ error: 'Not a member of this group' });
+    }
+
     const result = await query(
       'SELECT * FROM categories WHERE group_id = $1 ORDER BY name',
       [groupId]

@@ -22,6 +22,40 @@ export function positiveMoneyCents(value: unknown): number {
   return cents;
 }
 
+export interface ExpensePayer {
+  userId: number;
+  amount: number;
+}
+
+/** Every contributor must be a unique member and pay a positive, exact amount. */
+export function expensePayers(
+  amountCents: number,
+  groupMemberIds: number[],
+  payerId: unknown,
+  payers: unknown,
+): ExpensePayer[] {
+  const entries = payers === undefined ? [{ userId: payerId, amount: amountCents / 100 }] : payers;
+  if (!Array.isArray(entries) || entries.length === 0) {
+    throw new TransactionValidationError('Select at least one payer');
+  }
+  const members = new Set(groupMemberIds);
+  const seen = new Set<number>();
+  let total = 0;
+  const validated = entries.map(payer => {
+    if (!payer || !members.has(payer.userId) || seen.has(payer.userId)) {
+      throw new TransactionValidationError('Select unique group members as payers');
+    }
+    seen.add(payer.userId);
+    const cents = positiveMoneyCents(payer.amount);
+    total += cents;
+    return { userId: payer.userId, amount: cents / 100 };
+  });
+  if (total !== amountCents) {
+    throw new TransactionValidationError('Payer amounts must add up to the expense amount');
+  }
+  return validated;
+}
+
 interface Split {
   userId: number;
   amount: number;

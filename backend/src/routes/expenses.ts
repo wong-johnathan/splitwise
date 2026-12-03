@@ -3,7 +3,9 @@ import { query, pool } from '../db/pool';
 import { requireAuth, AuthRequest } from '../middleware/auth';
 import { broadcastToGroup } from '../services/websocket';
 import { logActivity } from '../services/activity-log';
-import { expenseSplits, positiveMoneyCents, transactionCurrency, TransactionValidationError } from '../services/transaction-amounts';
+import { expensePayers, expenseSplits, positiveMoneyCents, transactionCurrency, TransactionValidationError } from '../services/transaction-amounts';
+
+import { getExpensePayers, writeExpensePayers } from '../services/expense-payers';
 
 const router = Router();
 router.use(requireAuth);
@@ -25,7 +27,7 @@ async function expenseCategory(groupId: number, categoryId: unknown): Promise<nu
 // POST /api/expenses — create expense with splits
 router.post('/', async (req: AuthRequest, res) => {
   try {
-    const { groupId, description, amount, splitMethod, paidBy, splits, memberIds, date, categoryId, currency, fxRate } = req.body;
+    const { groupId, description, amount, splitMethod, paidBy, payers, splits, memberIds, date, categoryId, currency, fxRate } = req.body;
 
     if (!groupId || !description || !amount) {
       return res.status(400).json({ error: 'groupId, description, and amount are required' });
@@ -47,10 +49,8 @@ router.post('/', async (req: AuthRequest, res) => {
     }
     const members = await query('SELECT user_id FROM group_members WHERE group_id = $1 ORDER BY user_id', [groupId]);
     const groupMemberIds = members.rows.map(row => row.user_id);
-    const payerId = paidBy || req.userId;
-    if (!groupMemberIds.includes(payerId)) {
-      return res.status(400).json({ error: 'Payer must be a group member' });
-    }
+    const validatedPayers = expensePayers(numCents, groupMemberIds, paidBy ?? req.userId, payers);
+    const payerId = validatedPayers[0].userId;
     const method = splitMethod || 'equal';
     const validatedSplits = expenseSplits(numCents, method, groupMemberIds, memberIds, splits);
     const selectedCategory = await expenseCategory(groupId, categoryId);
@@ -59,6 +59,7 @@ router.post('/', async (req: AuthRequest, res) => {
     const client = await pool.connect();
     let expenseResult;
     let splitsResult;
+    let payerRows;
     try {
       await client.query('BEGIN');
       expenseResult = await client.query(
@@ -67,6 +68,7 @@ router.post('/', async (req: AuthRequest, res) => {
         [groupId, payerId, description, numAmount, method, date || new Date(), selectedCategory, expenseCurrency, amountInBase, rate]
       );
       const expenseId = expenseResult.rows[0].id;
+      await writeExpensePayers(client, expenseId, validatedPayers);
       for (const split of validatedSplits) {
         await client.query(
           'INSERT INTO expense_splits (expense_id, user_id, amount, percentage) VALUES ($1, $2, $3, $4)',
@@ -74,6 +76,7 @@ router.post('/', async (req: AuthRequest, res) => {
         );
       }
       splitsResult = await client.query('SELECT * FROM expense_splits WHERE expense_id = $1 ORDER BY id', [expenseId]);
+      payerRows = (await getExpensePayers([expenseId], client)).get(expenseId) ?? [];
       await client.query('COMMIT');
     } catch (err) {
       await client.query('ROLLBACK');
@@ -84,8 +87,9 @@ router.post('/', async (req: AuthRequest, res) => {
     const expenseId = expenseResult.rows[0].id;
 
     res.status(201).json({
-      expense: { ...expenseResult.rows[0], amount: parseFloat(expenseResult.rows[0].amount) },
+      expense: { ...expenseResult.rows[0], amount: parseFloat(expenseResult.rows[0].amount), payers: payerRows },
       splits: splitsResult.rows,
+      payers: payerRows,
     });
 
     // Broadcast real-time update
@@ -99,7 +103,7 @@ router.post('/', async (req: AuthRequest, res) => {
       groupId, actorId: req.userId!, actionType: 'created', entityType: 'expense',
       entityId: expenseId,
       description: `created "${description}" (${expenseCurrency} ${numAmount.toFixed(2)}, ${splitDesc})`,
-      metadata: { description, amount: numAmount, splitMethod, paidBy: payerId },
+      metadata: { description, amount: numAmount, splitMethod, paidBy: payerId, payers: validatedPayers },
     }).catch(console.error);
   } catch (err) {
     if (err instanceof TransactionValidationError) return res.status(400).json({ error: err.message });
@@ -116,6 +120,14 @@ router.get('/', async (req: AuthRequest, res) => {
       return res.status(400).json({ error: 'groupId query parameter is required' });
     }
 
+    const membership = await query(
+      'SELECT 1 FROM group_members WHERE group_id = $1 AND user_id = $2',
+      [groupId, req.userId]
+    );
+    if (membership.rows.length === 0) {
+      return res.status(403).json({ error: 'Not a member of this group' });
+    }
+
     // Fetch expenses with splits and category info
     const expenseResult = await query(
       `SELECT e.*, u.name AS paid_by_name, u.email AS paid_by_email,
@@ -128,6 +140,7 @@ router.get('/', async (req: AuthRequest, res) => {
       [groupId]
     );
 
+    const payersByExpense = await getExpensePayers(expenseResult.rows.map(expense => expense.id));
     const expenses = await Promise.all(
       expenseResult.rows.map(async (expense) => {
         const splitsResult = await query(
@@ -142,6 +155,7 @@ router.get('/', async (req: AuthRequest, res) => {
           ...expense,
           type: 'expense',
           amount: parseFloat(expense.amount),
+          payers: payersByExpense.get(expense.id) ?? [],
           splits: splitsResult.rows.map((s: any) => ({
             ...s,
             amount: parseFloat(s.amount),
@@ -240,8 +254,10 @@ router.get('/:id', async (req: AuthRequest, res) => {
       [expenseId]
     );
 
+    const payerRows = (await getExpensePayers([expenseId])).get(expenseId) ?? [];
     res.json({
-      expense: { ...expense, amount: parseFloat(expense.amount) },
+      expense: { ...expense, amount: parseFloat(expense.amount), payers: payerRows },
+      payers: payerRows,
       splits: splitsResult.rows.map((s: any) => ({
         ...s,
         amount: parseFloat(s.amount),
@@ -261,7 +277,7 @@ router.put('/:id', async (req: AuthRequest, res) => {
       return res.status(400).json({ error: 'Invalid expense ID' });
     }
 
-    const { description, amount, paidBy, splitMethod, splits, memberIds, date, categoryId, currency, fxRate } = req.body;
+    const { description, amount, paidBy, payers, splitMethod, splits, memberIds, date, categoryId, currency, fxRate } = req.body;
 
     if (!description || !amount) {
       return res.status(400).json({ error: 'description and amount are required' });
@@ -285,14 +301,21 @@ router.put('/:id', async (req: AuthRequest, res) => {
     }
 
     const groupId = existing.rows[0].group_id;
-    const payerId = paidBy || existing.rows[0].paid_by;
     const expenseDate = date || existing.rows[0].expense_date;
     const method = splitMethod || 'equal';
     const members = await query('SELECT user_id FROM group_members WHERE group_id = $1 ORDER BY user_id', [groupId]);
     const groupMemberIds = members.rows.map(row => row.user_id);
-    if (!groupMemberIds.includes(payerId)) {
-      return res.status(400).json({ error: 'Payer must be a group member' });
+    const oldPayers = (await getExpensePayers([expenseId])).get(expenseId) ?? [];
+    let requestedPayers = payers;
+    if (requestedPayers === undefined && oldPayers.length > 1) {
+      if (positiveMoneyCents(existing.rows[0].amount) !== numCents ||
+          (paidBy != null && paidBy !== existing.rows[0].paid_by)) {
+        throw new TransactionValidationError('Specify payer amounts when changing a multi-payer expense');
+      }
+      requestedPayers = oldPayers.map(payer => ({ userId: payer.user_id, amount: payer.amount }));
     }
+    const validatedPayers = expensePayers(numCents, groupMemberIds, paidBy ?? existing.rows[0].paid_by, requestedPayers);
+    const payerId = validatedPayers[0].userId;
     const validatedSplits = expenseSplits(numCents, method, groupMemberIds, memberIds, splits);
     const selectedCategory = await expenseCategory(groupId, categoryId);
     const { currency: expenseCurrency, rate, amountInBase } = await transactionCurrency(
@@ -312,7 +335,9 @@ router.put('/:id', async (req: AuthRequest, res) => {
         [description, numAmount, payerId, method, expenseDate, selectedCategory, expenseCurrency, amountInBase, rate, expenseId]
       );
 
-      // 2. Delete existing splits
+      // 2. Replace payer contributions and splits in the same transaction
+      await client.query('DELETE FROM expense_payers WHERE expense_id = $1', [expenseId]);
+      await writeExpensePayers(client, expenseId, validatedPayers);
       await client.query('DELETE FROM expense_splits WHERE expense_id = $1', [expenseId]);
 
       // 3. Insert validated splits
@@ -323,10 +348,8 @@ router.put('/:id', async (req: AuthRequest, res) => {
         );
       }
 
-      await client.query('COMMIT');
-
-      // Fetch updated splits for response
-      const splitsResult = await query(
+      // Fetch updated splits and contributors before committing.
+      const splitsResult = await client.query(
         `SELECT es.*, u.name, u.email
          FROM expense_splits es
          JOIN users u ON u.id = es.user_id
@@ -335,8 +358,12 @@ router.put('/:id', async (req: AuthRequest, res) => {
         [expenseId]
       );
 
+      const payerRows = (await getExpensePayers([expenseId], client)).get(expenseId) ?? [];
+      await client.query('COMMIT');
+
       res.json({
-        expense: { ...updateResult.rows[0], amount: parseFloat(updateResult.rows[0].amount) },
+        expense: { ...updateResult.rows[0], amount: parseFloat(updateResult.rows[0].amount), payers: payerRows },
+        payers: payerRows,
         splits: splitsResult.rows.map((s: any) => ({ ...s, amount: parseFloat(s.amount) })),
       });
 
@@ -358,8 +385,8 @@ router.put('/:id', async (req: AuthRequest, res) => {
         entityId: expenseId,
         description: updateDesc,
         metadata: {
-          old: { description: oldExpense.description, amount: oldAmount, splitMethod: oldExpense.split_method, paidBy: oldExpense.paid_by },
-          new: { description, amount: numAmount, splitMethod, paidBy: payerId },
+          old: { description: oldExpense.description, amount: oldAmount, splitMethod: oldExpense.split_method, paidBy: oldExpense.paid_by, payers: oldPayers },
+          new: { description, amount: numAmount, splitMethod, paidBy: payerId, payers: validatedPayers },
         },
       }).catch(console.error);
     } catch (err) {

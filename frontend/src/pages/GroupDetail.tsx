@@ -11,11 +11,17 @@ import { LoadingSpinner } from '@/components/ui/loading';
 import { EmptyState } from '@/components/ui/empty-state';
 import { formatDate } from '@/lib/utils';
 import { formatCurrencyByCode, SUPPORTED_CURRENCIES } from '@/lib/currencies';
-import { ArrowLeft, ArrowLeftRight, Pencil, Plus, Search, Trash2, UserPlus, Wallet } from 'lucide-react';
+import { ArrowLeft, ArrowLeftRight, Pencil, Plus, Search, Trash2, UserPlus, Wallet, Download, Paperclip, Repeat, Copy } from 'lucide-react';
 import AddMemberDialog from '@/components/AddMemberDialog';
 import ActivityFeed from '@/components/ActivityFeed';
 import SpendingBreakdown from '@/components/SpendingBreakdown';
 import CollapsibleCard from '@/components/CollapsibleCard';
+import ReceiptAttachments from '@/components/ReceiptAttachments';
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Textarea } from '@/components/ui/textarea';
+import { buildSettlementSummary, downloadGroupCsv } from '@/lib/group-export';
+import GroupFeatures from '@/components/GroupFeatures';
+import ReminderControls from '@/components/ReminderControls';
 
 interface Transaction {
   id: number;
@@ -34,6 +40,9 @@ interface Transaction {
   category_icon?: string;
   currency?: string;
   amount_in_base?: number | string;
+  fx_rate?: number | string;
+  to_user?: number;
+  payers?: { user_id: number; name: string; amount: number; amount_in_base?: number }[];
   splits: {
     id: number;
     user_id: number;
@@ -74,6 +83,7 @@ interface Group {
   created_by: number;
   base_currency?: string;
   multi_currency?: boolean;
+  archived_at?: string | null;
 }
 
 type TransactionFilter = 'all' | 'expense' | 'payment';
@@ -120,6 +130,10 @@ export default function GroupDetail() {
   const [filter, setFilter] = useState<TransactionFilter>('all');
   const [sort, setSort] = useState<'newest' | 'oldest'>('newest');
   const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const [receiptExpense, setReceiptExpense] = useState<Transaction | null>(null);
+  const [showSettlementSummary, setShowSettlementSummary] = useState(false);
+  const [copiedSummary, setCopiedSummary] = useState(false);
+  const [summaryCopyError, setSummaryCopyError] = useState(false);
 
   const groupId = Number(id);
   const userId = user?.id;
@@ -203,6 +217,7 @@ export default function GroupDetail() {
           transaction.category_name,
           transaction.note,
           transaction.currency || baseCurrency,
+          ...(transaction.payers || []).map((payer) => payer.name),
           ...transaction.splits.map((split) => split.name),
         ];
         return fields.some((field) => field?.toLocaleLowerCase().includes(query));
@@ -323,6 +338,7 @@ export default function GroupDetail() {
               <span className="rounded-full bg-white border border-slate-200 px-2.5 py-1 text-xs font-semibold text-slate-600">
                 {baseCurrency}{isMultiCurrency && ' · Multi-currency'}
               </span>
+              {group.archived_at && <span className="rounded-full bg-slate-200 px-2.5 py-1 text-xs font-semibold text-slate-700">Archived</span>}
             </div>
             <p className="text-sm text-slate-500">
               {members.length} member{members.length !== 1 ? 's' : ''}
@@ -336,11 +352,24 @@ export default function GroupDetail() {
             <Button className="h-11 gap-1.5" variant="outline" onClick={() => navigate(`/groups/${groupId}/settle-up`)}>
               <ArrowLeftRight size={16} aria-hidden="true" /> Settle Up
             </Button>
-            <Button className="h-11 gap-1.5" variant="outline" onClick={() => setShowAddMember(true)}>
+            <Button className="h-11 gap-1.5" variant="outline" disabled={Boolean(group.archived_at)} onClick={() => setShowAddMember(true)}>
               <UserPlus size={16} aria-hidden="true" /> Add Member
             </Button>
           </div>
         </header>
+
+        <div className="mb-5 flex flex-wrap gap-2" role="group" aria-label="Group tools">
+          <Button variant="outline" className="gap-1.5" onClick={() => navigate(`/groups/${groupId}/recurring`)}>
+            <Repeat size={16} aria-hidden="true" /> Recurring expenses
+          </Button>
+          <Button variant="outline" className="gap-1.5" disabled={transactions.length === 0 || Boolean(loadError)} onClick={() => downloadGroupCsv(group.name, transactions, baseCurrency)}>
+            <Download size={16} aria-hidden="true" /> Export CSV
+          </Button>
+          <Button variant="outline" className="gap-1.5" disabled={Boolean(loadError)} onClick={() => { setCopiedSummary(false); setSummaryCopyError(false); setShowSettlementSummary(true); }}>
+            <Copy size={16} aria-hidden="true" /> Settlement summary
+          </Button>
+        </div>
+        {group.archived_at && <p className="mb-4 text-sm rounded-lg border bg-slate-100 p-3 text-slate-600">This group is archived. Its balance and history are preserved. Restore it in Group Settings to create a new invite or manually resume recurring expenses.</p>}
 
         {loadError && (
           <div role="alert" className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 flex flex-wrap gap-2 items-center justify-between text-sm text-amber-900">
@@ -480,7 +509,7 @@ export default function GroupDetail() {
                                 </div>
                                 {!payment && (
                                   <div className="flex items-center gap-1.5 flex-wrap text-xs">
-                                    <span className="text-slate-500">Paid by {transaction.paid_by_name}</span>
+                                    <span className="text-slate-500">{(transaction.payers?.length || 0) > 1 ? `${transaction.payers!.length} people paid` : `Paid by ${transaction.payers?.[0]?.name || transaction.paid_by_name}`}</span>
                                     {transaction.category_name && (
                                       <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">
                                         {transaction.category_icon && <span aria-hidden="true">{transaction.category_icon}</span>}
@@ -491,6 +520,11 @@ export default function GroupDetail() {
                                 )}
                                 <p className="text-xs text-slate-500">{formatDate(transaction.expense_date || transaction.created_at)}</p>
                                 {transaction.note && <p className="text-sm text-slate-600 break-words">{transaction.note}</p>}
+                                {!payment && (transaction.payers?.length || 0) > 1 && (
+                                  <ul aria-label="Payer contributions" className="space-y-1 mt-2 text-xs text-slate-600">
+                                    {transaction.payers!.map((payer) => <li key={payer.user_id}>{payer.name} paid {formatCurrencyByCode(payer.amount, currency)}</li>)}
+                                  </ul>
+                                )}
                               </div>
                               <div className="text-right shrink-0 max-w-[45%]">
                                 <span className={`block font-bold text-base sm:text-lg break-words ${payment ? 'text-emerald-800' : 'text-slate-900'}`}>
@@ -511,6 +545,9 @@ export default function GroupDetail() {
                                 ))}
                               </div>
                               <div className="flex gap-1 ml-auto">
+                                {!payment && <button type="button" onClick={() => setReceiptExpense(transaction)} disabled={deleting}
+                                  className="h-10 w-10 flex items-center justify-center text-slate-600 hover:text-blue-700 hover:bg-blue-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-md disabled:opacity-50"
+                                  title="View receipts" aria-label="View receipts"><Paperclip size={16} aria-hidden="true" /></button>}
                                 <button
                                   type="button"
                                   disabled={deleting}
@@ -601,6 +638,7 @@ export default function GroupDetail() {
                     {debts.map((debt) => (
                       <div key={`${debt.fromUser}-${debt.toUser}`} className="rounded-md bg-slate-50 p-2.5 text-sm break-words">
                         {debt.fromUserName} owes <strong>{formatCurrencyByCode(debt.amount, baseCurrency)}</strong> to {debt.toUserName}
+                        {!group.archived_at && debt.toUser === userId && <div className="mt-2"><ReminderControls groupId={groupId} recipientId={debt.fromUser} recipientName={debt.fromUserName} /></div>}
                       </div>
                     ))}
                   </div>
@@ -660,6 +698,7 @@ export default function GroupDetail() {
                   <p className="text-xs text-slate-500">Allow new expenses in currencies other than the base.</p>
                 </div>
                 {savingSettings && <p role="status" className="text-xs text-slate-500">Saving settings...</p>}
+                <GroupFeatures groupId={groupId} archivedAt={group.archived_at} isOwner={group.created_by === userId} onChanged={loadData} />
                 {group.created_by === userId && (
                   <div className="border-t border-slate-100 pt-4">
                     <button
@@ -706,6 +745,29 @@ export default function GroupDetail() {
           onAdded={loadData}
         />
       )}
+      {receiptExpense && <Dialog open onClose={() => setReceiptExpense(null)}>
+        <DialogContent>
+          <DialogHeader><DialogTitle>{receiptExpense.description}</DialogTitle></DialogHeader>
+          <ReceiptAttachments expenseId={receiptExpense.id} readOnly compact />
+          <Button variant="outline" className="mt-4 w-full" onClick={() => setReceiptExpense(null)}>Close</Button>
+        </DialogContent>
+      </Dialog>}
+      <Dialog open={showSettlementSummary} onClose={() => setShowSettlementSummary(false)}>
+        <DialogContent>
+          <DialogHeader><DialogTitle>Settlement summary</DialogTitle></DialogHeader>
+          <p className="text-sm text-slate-600 mb-3">Copy this summary to share yourself. Nothing is sent automatically.</p>
+          <Textarea readOnly aria-label="Settlement summary text" rows={8} value={buildSettlementSummary(group.name, baseCurrency, debts)} onFocus={(event) => event.currentTarget.select()} />
+          <div className="flex gap-2 mt-3 flex-wrap">
+            <Button onClick={async () => {
+              try { await navigator.clipboard.writeText(buildSettlementSummary(group.name, baseCurrency, debts)); setCopiedSummary(true); }
+              catch { setSummaryCopyError(true); }
+            }} className="gap-1.5"><Copy size={16} aria-hidden="true" /> Copy summary</Button>
+            <Button variant="outline" onClick={() => setShowSettlementSummary(false)}>Close</Button>
+            {copiedSummary && <span role="status" className="text-sm text-emerald-700 self-center">Copied!</span>}
+          </div>
+          {summaryCopyError && <p role="status" className="mt-2 text-xs text-slate-600">Clipboard unavailable. Select and copy the text manually.</p>}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

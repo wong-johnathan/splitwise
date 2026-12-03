@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useLocation } from 'react-router-dom';
 import { GoogleLogin, type CredentialResponse } from '@react-oauth/google';
 import { useAuth } from '@/hooks/use-auth';
 import { Card, CardContent, CardDescription, CardHeader } from '@/components/ui/card';
@@ -11,6 +11,10 @@ export default function Login() {
   const [loading, setLoading] = useState(false);
   const { googleLogin, user } = useAuth();
   const navigate = useNavigate();
+  const location = useLocation();
+  // Only return to the app's known invitation route, never a caller-provided external URL.
+  const returnTo = location.state?.returnTo;
+  const destination = typeof returnTo === 'string' && /^\/join\/[A-Za-z0-9_-]{1,100}$/.test(returnTo) ? returnTo : '/dashboard';
   const [buttonWidth, setButtonWidth] = useState(() => Math.max(200, Math.min(300, window.innerWidth - 64)));
 
   useEffect(() => {
@@ -20,8 +24,8 @@ export default function Login() {
   }, []);
 
   useEffect(() => {
-    if (user) navigate('/dashboard', { replace: true });
-  }, [user, navigate]);
+    if (user) navigate(destination, { replace: true });
+  }, [user, navigate, destination]);
 
   const handleGoogleSuccess = async (response: CredentialResponse) => {
     if (!response.credential) {
@@ -32,7 +36,7 @@ export default function Login() {
     setError('');
     try {
       await googleLogin(response.credential);
-      navigate('/dashboard');
+      navigate(destination, { replace: true });
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Google sign-in failed');
     } finally {
@@ -56,7 +60,7 @@ export default function Login() {
             <li className="flex items-center gap-3"><ReceiptText className="h-4 w-4 shrink-0" aria-hidden="true" /> Choose how each bill is split</li>
             <li className="flex items-center gap-3"><ArrowLeftRight className="h-4 w-4 shrink-0" aria-hidden="true" /> Track balances and settle up</li>
           </ul>
-          <p className="text-sm text-slate-600 text-center">Sign in with your Google account to get started.</p>
+          <p className="text-sm text-slate-600 text-center">{destination.startsWith('/join/') ? 'Sign in with your Google account to view your group invitation.' : 'Sign in with your Google account to get started.'}</p>
           {error && (
             <div role="alert" className="w-full p-3 text-sm text-red-700 bg-red-50 rounded-md border border-red-200 text-center">
               {error}

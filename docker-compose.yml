@@ -37,6 +37,7 @@ services:
       REDIS_URL: redis://redis:6379
       JWT_SECRET: dev-secret-do-not-use-in-production
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      ENABLE_TEST_AUTH: ${ENABLE_TEST_AUTH:-false}
     volumes:
       - ./backend/src:/app/src
       - ./backend/package.json:/app/package.json

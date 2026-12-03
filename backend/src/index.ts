@@ -16,6 +16,11 @@ import categoryRoutes from './routes/categories';
 import testAuthRoutes from './routes/test-auth';
 import activityLogRoutes from './routes/activity-logs';
 import currencyRoutes from './routes/currencies';
+import receiptRoutes from './routes/receipts';
+import groupFeatureRoutes from './routes/group-features';
+import reminderRoutes from './routes/reminders';
+import recurringRoutes from './routes/recurring';
+import { startRecurringScheduler } from './services/recurring';
 
 const app = express();
 
@@ -40,9 +45,14 @@ app.use('/api/users', userRoutes);
 app.use('/api/expenses', expenseRoutes);
 app.use('/api/payments', paymentRoutes);
 app.use('/api/categories', categoryRoutes);
-app.use('/api/auth', testAuthRoutes);
+// Test identities are explicitly enabled only in disposable development/CI environments.
+if (process.env.ENABLE_TEST_AUTH === 'true' && process.env.NODE_ENV !== 'production') app.use('/api/auth', testAuthRoutes);
 app.use('/api/activity-logs', activityLogRoutes);
 app.use('/api/currencies', currencyRoutes);
+app.use('/api/receipts', receiptRoutes);
+app.use('/api/group-features', groupFeatureRoutes);
+app.use('/api/reminders', reminderRoutes);
+app.use('/api/recurring', recurringRoutes);
 
 // 404 handler
 app.use((_req, res) => {
@@ -60,24 +70,30 @@ const server = http.createServer(app);
 initWebSocket(server);
 
 // Start server
-server.listen(config.PORT, async () => {
-  try {
-    await runMigrations();
-  } catch {
-    console.error('❌ Failed to run migrations, server may not function correctly');
-  }
-  console.log(`🚀 SplitEasy backend running on http://localhost:${config.PORT}`);
+let stopRecurring: (() => void) | undefined;
+async function start() {
+  await runMigrations();
+  stopRecurring = startRecurringScheduler();
+  server.listen(config.PORT, () => {
+    console.log(`🚀 SplitEasy backend running on http://localhost:${config.PORT}`);
+  });
+}
+void start().catch((error) => {
+  console.error('❌ Failed to run migrations; backend did not start', error);
+  void pool.end().finally(() => process.exit(1));
 });
 
 // Graceful shutdown
 process.on('SIGTERM', async () => {
   console.log('SIGTERM received, shutting down...');
+  stopRecurring?.();
   await pool.end();
   server.close(() => process.exit(0));
 });
 
 process.on('SIGINT', async () => {
   console.log('SIGINT received, shutting down...');
+  stopRecurring?.();
   await pool.end();
   server.close(() => process.exit(0));
 });

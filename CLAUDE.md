@@ -37,7 +37,7 @@ cd frontend && npx playwright test    # all e2e tests
 cd frontend && npx playwright test e2e/auth.spec.ts  # single spec
 ```
 
-E2e tests authenticate via `POST /api/auth/test-login` with header `x-test-auth: spliteasy-e2e-test-secret` (see `backend/src/routes/test-auth.ts`).
+Start the disposable E2E backend with `ENABLE_TEST_AUTH=true` (disabled by default and ignored in production). E2e tests authenticate via `POST /api/auth/test-login` with header `x-test-auth: spliteasy-e2e-test-secret` (see `backend/src/routes/test-auth.ts`).
 
 ## Architecture
 
@@ -54,7 +54,7 @@ E2e tests authenticate via `POST /api/auth/test-login` with header `x-test-auth:
 
 **Multi-currency:** Groups have `base_currency` and `multi_currency` flag. When multi-currency is enabled, expenses store `currency`, `fx_rate`, and `amount_in_base`. The FX rate sent from frontend is target→base (inverted from the API's base→target format), so `amount_in_base = amount * fx_rate`.
 
-**Migrations:** SQL files in `backend/src/db/migrations/`. `init.sql` runs on first DB creation via Docker entrypoint. Subsequent migrations (002–005) run idempotently on every backend startup via `db/migrate.ts`. New migrations need both a SQL file and a corresponding block in `migrate.ts`.
+**Migrations:** SQL files in `backend/src/db/migrations/`. `init.sql` runs on first DB creation via Docker entrypoint. Migrations 002–005 are verified on startup. Numbered migrations 006 and later run transactionally under a database lock and are tracked in `schema_migrations`, before server readiness. New numbered SQL migrations are discovered automatically.
 
 **Auth:** Google OAuth only (no email/password in production). JWT stored in localStorage, 7-day expiry. E2e tests use a separate test-login endpoint.
 

@@ -18,6 +18,7 @@ interface Expense {
   category_icon?: string | null;
   currency?: string;
   amount_in_base?: number | string | null;
+  payers?: { user_id: number; name: string; amount: number; amount_in_base?: number }[];
 }
 
 interface Props {
@@ -77,16 +78,25 @@ export default function SpendingBreakdown({ expenses, baseCurrency }: Props) {
   const personData = useMemo(() => {
     const map = new Map<number, ChartItem>();
     for (const expense of realExpenses) {
-      const existing = map.get(expense.paid_by);
-      if (existing) {
-        existing.value += expense.convertedAmount;
-      } else {
-        map.set(expense.paid_by, {
-          name: expense.paid_by_name,
-          value: expense.convertedAmount,
-          color: CHART_COLORS[map.size % CHART_COLORS.length],
+      const contributors = expense.payers?.length ? expense.payers : [{
+        user_id: expense.paid_by, name: expense.paid_by_name,
+        amount: expense.amount, amount_in_base: expense.convertedAmount,
+      }];
+      const convertedCents = Math.round(expense.convertedAmount * 100);
+      const baseCents = contributors.map(payer => payer.amount_in_base != null
+        ? Math.round(payer.amount_in_base * 100)
+        : Math.floor(convertedCents * payer.amount / expense.amount));
+      // Prefer exact per-payer amounts from the server; reconcile older data's
+      // proportional fallback so the chart always sums to the group expense.
+      baseCents[0] += convertedCents - baseCents.reduce((sum, amount) => sum + amount, 0);
+      contributors.forEach((payer, index) => {
+        const existing = map.get(payer.user_id);
+        const value = baseCents[index] / 100;
+        if (existing) existing.value += value;
+        else map.set(payer.user_id, {
+          name: payer.name, value, color: CHART_COLORS[map.size % CHART_COLORS.length],
         });
-      }
+      });
     }
     return [...map.values()].sort((a, b) => b.value - a.value);
   }, [realExpenses]);

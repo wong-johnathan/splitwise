@@ -79,7 +79,7 @@ jobs:
 
       - name: Run database migration
         working-directory: ./backend
-        run: psql -h localhost -U ${{ env.POSTGRES_USER }} -d ${{ env.POSTGRES_DB }} -f src/db/migrations/init.sql
+        run: npm run migrate
         env:
           PGPASSWORD: ${{ env.POSTGRES_PASSWORD }}
 
@@ -89,6 +89,8 @@ jobs:
         env:
           DATABASE_URL: ${{ env.DATABASE_URL }}
           JWT_SECRET: ${{ env.JWT_SECRET }}
+          GROUP_BALANCE_TEST_DATABASE_URL: ${{ env.DATABASE_URL }}
+          RECURRING_TEST_DATABASE_URL: ${{ env.DATABASE_URL }}
 
       - name: Install frontend dependencies
         working-directory: ./frontend
@@ -190,6 +192,7 @@ jobs:
         env:
           DATABASE_URL: ${{ env.DATABASE_URL }}
           JWT_SECRET: ${{ env.JWT_SECRET }}
+          ENABLE_TEST_AUTH: "true"
 
       - name: Install frontend dependencies
         working-directory: ./frontend
