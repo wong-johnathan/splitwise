@@ -8,9 +8,17 @@ export function moneyCents(value: unknown): number {
   if ((typeof value !== 'string' && typeof value !== 'number') || String(value).trim() === '') {
     throw new TransactionValidationError('Enter a valid amount');
   }
+  // Validate decimal strings before converting: Number() otherwise accepts
+  // exponent/hex syntax and can silently round a tiny sub-cent value.
+  if (typeof value === 'string' && !/^(?:\d+\.?\d{0,2}|\.\d{1,2})$/.test(value.trim())) {
+    throw new TransactionValidationError('Amounts must be non-negative and have at most two decimal places');
+  }
   const number = Number(value);
   const cents = Math.round(number * 100);
-  if (!Number.isFinite(number) || number < 0 || cents > MAX_CENTS || Math.abs(cents / 100 - number) > 0.0000001) {
+  // Allow floating-point arithmetic noise of a representable cent value,
+  // but not the much larger fixed tolerance that previously rounded sub-cents.
+  const roundingNoise = Number.EPSILON * Math.max(1, Math.abs(number));
+  if (!Number.isFinite(number) || number < 0 || cents > MAX_CENTS || Math.abs(cents / 100 - number) > roundingNoise) {
     throw new TransactionValidationError('Amounts must be non-negative and have at most two decimal places');
   }
   return cents;
@@ -107,6 +115,15 @@ export function expenseSplits(
     }
     return entry;
   });
+  // Explicit selected members and submitted rows are two representations
+  // of the same participants. Reject a mismatch instead of silently charging
+  // a different set of people; older clients may omit memberIds entirely.
+  if (memberIds !== undefined && (
+    !Array.isArray(memberIds) || memberIds.length !== seen.size ||
+    new Set(memberIds).size !== memberIds.length || !memberIds.every(id => seen.has(id))
+  )) {
+    throw new TransactionValidationError('Split rows must match the selected group members');
+  }
   if (total !== amountCents) throw new TransactionValidationError('Split amounts must add up to the expense amount');
   if (method === 'percentage') {
     if (percentageTotal !== 10000) throw new TransactionValidationError('Percentages must add up to 100%');

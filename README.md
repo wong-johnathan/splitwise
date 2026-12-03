@@ -84,7 +84,7 @@ Click into a group → **Add Expense**.
 - **Percentages**: assign percentages that add up to 100%.
 - **Exact amounts**: manually assign how much each selected person owes.
 
-A live split preview shows each member’s actual share, including rounding to cents. Use **Multiple payers** when more than one person contributes to the bill. Payer contributions must add up to the expense total, independently of each participant’s share. Attach up to five JPEG, PNG or PDF receipts (maximum 5 MiB each) while adding or editing the expense. Multi-currency groups show the transaction currency and its converted base-currency amount.
+A live split preview shows each member’s actual share, including rounding to cents. For exact amounts and percentages, choose the **Remaining share** participant; their share adjusts automatically so valid allocations equal the full bill (and percentages total 100.00%). Over-allocated or invalid splits cannot be saved. If an older saved allocation is inconsistent, review the proposed correction before saving. Use **Multiple payers** when more than one person contributes to the bill. Payer contributions must add up to the expense total, independently of each participant’s share. Attach up to five JPEG, PNG or PDF receipts (maximum 5 MiB each) while adding or editing the expense. Multi-currency groups show the transaction currency and its converted base-currency amount.
 
 ### 4. View balances
 
@@ -220,6 +220,19 @@ BACKEND_PROXY_TARGET=http://localhost:4000 npm run dev
 ```
 
 For local Playwright tests against a disposable database, start the backend with `ENABLE_TEST_AUTH=true`. Never enable test authentication in a real deployment.
+
+### Updating a production deployment
+
+The GitHub Actions pipeline publishes Docker Hub images after a successful merge to `main`. Check that the **Build & Push Docker Images** job passed, not just the tests/build. Its Docker Hub login requires the repository's `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` Actions secrets (use a valid Docker Hub access token with permission to publish the configured images).
+
+When the new images are published, run on the deployment host from the production Compose directory:
+
+```bash
+docker compose -f docker-compose.prod.yml pull backend frontend
+docker compose -f docker-compose.prod.yml up -d --no-deps backend frontend
+```
+
+This retains the existing PostgreSQL volume. If the host builds from a Git checkout instead of pulling published images, update that checkout to the reviewed revision and use `docker compose -f docker-compose.prod.yml up -d --build backend frontend`. A GitHub merge by itself does not restart a running production container.
 
 ### Adding a migration
 

@@ -11,6 +11,49 @@ jest.mock('../../services/websocket', () => ({ broadcastToGroup: jest.fn() }));
 jest.mock('../../services/activity-log', () => ({ logActivity: jest.fn().mockResolvedValue(undefined) }));
 jest.mock('../../services/exchange-rate', () => ({ getRate: jest.fn() }));
 
+const invalidSplits = [
+  {
+    label: 'custom split one cent under total', splitMethod: 'custom',
+    splits: [{ userId: 1, amount: 4.99 }, { userId: 2, amount: 5 }],
+    error: 'Split amounts must add up',
+  },
+  {
+    label: 'custom split one cent over total', splitMethod: 'custom',
+    splits: [{ userId: 1, amount: 5.01 }, { userId: 2, amount: 5 }],
+    error: 'Split amounts must add up',
+  },
+  {
+    label: 'percentage total 99.99%', splitMethod: 'percentage',
+    splits: [{ userId: 1, amount: 5, percentage: 50 }, { userId: 2, amount: 5, percentage: 49.99 }],
+    error: 'Percentages must add up',
+  },
+  {
+    label: 'percentage total 100.01%', splitMethod: 'percentage',
+    splits: [{ userId: 1, amount: 5, percentage: 50 }, { userId: 2, amount: 5, percentage: 50.01 }],
+    error: 'Percentages must add up',
+  },
+  {
+    label: 'percentages at 100% but amounts over total', splitMethod: 'percentage',
+    splits: [{ userId: 1, amount: 5.01, percentage: 50 }, { userId: 2, amount: 5, percentage: 50 }],
+    error: 'Split amounts must add up',
+  },
+  {
+    label: 'balanced amounts that disagree with percentages', splitMethod: 'percentage',
+    splits: [{ userId: 1, amount: 5, percentage: 40 }, { userId: 2, amount: 5, percentage: 60 }],
+    error: 'Split amounts must match',
+  },
+  {
+    label: 'custom split sub-cent precision', splitMethod: 'custom',
+    splits: [{ userId: 1, amount: 5.00000001 }, { userId: 2, amount: 5 }],
+    error: 'at most two decimal places',
+  },
+  {
+    label: 'participant mismatch with selected member IDs', splitMethod: 'custom',
+    splits: [{ userId: 1, amount: 10 }],
+    error: 'Split rows must match',
+  },
+];
+
 describe('expense creation', () => {
   const mockQuery = query as jest.Mock;
   const mockConnect = pool.connect as unknown as jest.Mock;
@@ -31,6 +74,40 @@ describe('expense creation', () => {
     expect(res.status).toBe(400);
     expect(res.body.error).toContain('Split amounts must add up');
     expect(mockConnect).not.toHaveBeenCalled();
+  });
+
+  it.each(invalidSplits)('rejects $label before inserting any expense rows', async ({ splitMethod, splits, error }) => {
+    const res = await request(app).post('/').send({
+      groupId: 5, description: 'Dinner', amount: 10, splitMethod, splits, memberIds: [1, 2],
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toContain(error);
+    expect(mockConnect).not.toHaveBeenCalled();
+  });
+
+  it('creates a percentage split with every cent allocated and persisted in tie order', async () => {
+    const splits = [
+      { user_id: 1, amount: '5.01', percentage: '50' },
+      { user_id: 2, amount: '5.00', percentage: '50' },
+    ];
+    const clientQuery = jest.fn().mockImplementation(async (sql: string, _params?: any[]) => {
+      if (sql.includes('INSERT INTO expenses')) return { rows: [{ id: 10, amount: '10.01', currency: 'EUR' }] };
+      if (sql.includes('FROM converted_payers cp')) return {
+        rows: [{ expense_id: 10, user_id: 1, name: 'Alice', amount: '10.01', base_amount: '10.01' }],
+      };
+      if (sql.startsWith('SELECT * FROM expense_splits')) return { rows: splits };
+      return { rows: [] };
+    });
+    mockConnect.mockResolvedValue({ query: clientQuery, release: jest.fn() });
+    const res = await request(app).post('/').send({
+      groupId: 5, description: 'Dinner', amount: 10.01, splitMethod: 'percentage', memberIds: [1, 2],
+      splits: [{ userId: 1, amount: 5.01, percentage: 50 }, { userId: 2, amount: 5, percentage: 50 }],
+    });
+    expect(res.status).toBe(201);
+    const inserted = clientQuery.mock.calls.filter(c => c[0].startsWith('INSERT INTO expense_splits'));
+    expect(inserted.map(c => c[1])).toEqual([[10, 1, 5.01, 50], [10, 2, 5, 50]]);
+    expect(res.body.splits).toEqual(splits);
+    expect(clientQuery.mock.calls.at(-1)).toEqual(['COMMIT']);
   });
 
   it('returns useful feedback when the selected category is no longer available', async () => {
@@ -152,6 +229,33 @@ describe('expense updates and reads', () => {
     expect(res.body.payers.map((p: any) => p.amount)).toEqual([6, 4]);
     const inserted = clientQuery.mock.calls.filter(c => c[0].startsWith('INSERT INTO expense_payers'));
     expect(inserted.map(c => c[1])).toEqual([[10, 1, 6], [10, 2, 4]]);
+  });
+
+  it.each(invalidSplits)('rejects $label on edit without replacing stored amounts', async ({ splitMethod, splits, error }) => {
+    mockExistingPayers();
+    const res = await request(app).put('/10').send({
+      description: 'Edited', amount: 10, splitMethod, splits, memberIds: [1, 2],
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.error).toContain(error);
+    expect(mockConnect).not.toHaveBeenCalled();
+  });
+
+  it('replaces custom / percentage split rows only with a complete, valid cent allocation', async () => {
+    mockExistingPayers();
+    const clientQuery = mockUpdateTransaction(oldPayerRows);
+    const res = await request(app).put('/10').send({
+      description: 'Edited', amount: 10, splitMethod: 'percentage', memberIds: [1, 2],
+      splits: [
+        { userId: 1, amount: 3.33, percentage: 33.33 },
+        { userId: 2, amount: 6.67, percentage: 66.67 },
+      ],
+    });
+    expect(res.status).toBe(200);
+    expect(clientQuery.mock.calls.find(c => c[0].startsWith('DELETE FROM expense_splits'))?.[1]).toEqual([10]);
+    const inserted = clientQuery.mock.calls.filter(c => c[0].startsWith('INSERT INTO expense_splits'));
+    expect(inserted.map(c => c[1])).toEqual([[10, 1, 3.33, 33.33], [10, 2, 6.67, 66.67]]);
+    expect(clientQuery.mock.calls.at(-1)).toEqual(['COMMIT']);
   });
 
   it('requires explicit new payer amounts before changing a multi-payer expense total', async () => {

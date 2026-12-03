@@ -15,7 +15,7 @@ import { LoadingSpinner } from '@/components/ui/loading';
 import { toLocalDatetimeString, toUtcIsoString } from '@/lib/utils';
 import CategoryPicker from '@/components/CategoryPicker';
 import { SUPPORTED_CURRENCIES, formatCurrencyByCode, getCurrencySymbol } from '@/lib/currencies';
-import { decimalCents, equalShares, MAX_EXPENSE_AMOUNT, percentageShares, type SplitMethod } from '@/lib/expense-splits';
+import { decimalCents, equalShares, MAX_EXPENSE_AMOUNT, percentageShares, proportionalBasisPoints, reconcileRemainingShare, type SplitMethod } from '@/lib/expense-splits';
 
 interface Member {
   id: number;
@@ -37,9 +37,49 @@ interface Props {
 const selectClassName = 'flex h-10 w-full min-w-0 rounded-md border border-input bg-background px-3 py-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring';
 const methods: { id: SplitMethod; label: string; description: string }[] = [
   { id: 'equal', label: 'Equal', description: 'Divide evenly between everyone selected.' },
-  { id: 'percentage', label: 'Percentages', description: 'Assign a percentage to each person. The total must be 100%.' },
-  { id: 'custom', label: 'Exact amounts', description: 'Enter each person’s share. The total must match the expense.' },
+  { id: 'percentage', label: 'Percentages', description: 'Set individual percentages; one person automatically receives the remaining percentage.' },
+  { id: 'custom', label: 'Exact amounts', description: 'Set individual amounts; one person automatically receives the remaining amount.' },
 ];
+
+function allocationEntries(ids: readonly number[], units: readonly number[]): Record<number, string> {
+  return Object.fromEntries(ids.map((id, i) => [id, (units[i] / 100).toFixed(2)]));
+}
+
+interface SavedSplitRow {
+  user_id: number;
+  amount: unknown;
+  percentage?: unknown;
+}
+
+/** Explain a legacy mismatch without changing any persisted expense. */
+function savedSplitIssue(amount: unknown, currency: string, method: SplitMethod, selectedIds: number[], rows: SavedSplitRow[]): string {
+  const total = decimalCents(String(amount));
+  const values = rows.map((row) => decimalCents(String(row.amount)));
+  const issues: string[] = [];
+  if (!selectedIds.length || selectedIds.length !== rows.length) {
+    issues.push('Some saved participants are missing or duplicated.');
+  }
+  const moneyValid = total !== null && total > 0 && values.every((value) => value !== null);
+  const savedTotal = values.reduce<number>((sum, value) => sum + (value ?? 0), 0);
+  if (!moneyValid) issues.push('Some saved amounts are missing or invalid.');
+  else if (savedTotal !== total) {
+    issues.push(`Saved shares total ${formatCurrencyByCode(savedTotal / 100, currency)}, but the bill is ${formatCurrencyByCode(total / 100, currency)}.`);
+  }
+  if (method === 'percentage') {
+    const points = rows.map((row) => decimalCents(String(row.percentage)));
+    const pointsTotal = points.reduce<number>((sum, value) => sum + (value ?? 0), 0);
+    const validPoints = points.every((value) => value !== null && value <= 10_000);
+    if (!validPoints) issues.push('Some saved percentages are missing or invalid.');
+    else if (pointsTotal !== 10_000) issues.push(`Saved percentages total ${(pointsTotal / 100).toFixed(2)}%, not 100.00%.`);
+    else if (moneyValid && savedTotal === total && percentageShares(total, points as number[]).some((share, i) => share !== values[i])) {
+      issues.push('Saved amounts do not match the cent-accurate percentage calculation.');
+    }
+  } else if (method === 'equal' && moneyValid && savedTotal === total &&
+    equalShares(total, rows.length).some((share, i) => share !== values[i])) {
+    issues.push('Saved amounts do not match the equal-split calculation.');
+  }
+  return issues.join(' ');
+}
 
 export default function ExpenseForm({ groupId, expenseId }: Props) {
   const { user } = useAuth();
@@ -69,6 +109,9 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
   const [checkedMembers, setCheckedMembers] = useState<Set<number>>(new Set());
   const [customSplits, setCustomSplits] = useState<Record<number, string>>({});
   const [percentSplits, setPercentSplits] = useState<Record<number, string>>({});
+  const [remainingMemberId, setRemainingMemberId] = useState<number | null>(null);
+  const [seedCustomOnAmount, setSeedCustomOnAmount] = useState(false);
+  const [legacyIssue, setLegacyIssue] = useState('');
   const [date, setDate] = useState(() => toLocalDatetimeString(new Date()));
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -125,13 +168,25 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
           // Keep saved split order so an unrelated edit does not move a
           // leftover cent from one participant to another.
           const memberIds = new Set(ms.map((member) => member.id));
-          setCheckedMembers(new Set(expenseData.splits.map((s) => s.user_id).filter((id) => memberIds.has(id))));
+          const savedIds = [...new Set<number>(expenseData.splits.map((s) => s.user_id).filter((id) => memberIds.has(id)))];
+          setCheckedMembers(new Set(savedIds));
+          setRemainingMemberId(savedIds[savedIds.length - 1] ?? null);
+          setSeedCustomOnAmount(false);
           setCustomSplits(Object.fromEntries(expenseData.splits.map((s) => [s.user_id, String(s.amount)])));
-          setPercentSplits(Object.fromEntries(expenseData.splits.filter((s) => s.percentage != null).map((s) => [s.user_id, String(s.percentage)])));
+          const savedPercentages = Object.fromEntries(expenseData.splits.filter((s) => s.percentage != null).map((s) => [s.user_id, String(s.percentage)]));
+          // Older percentage records may have saved only monetary shares. If
+          // those are all valid, seed a proportional proposal for explicit review.
+          const savedAmounts = savedIds.map((memberId) => decimalCents(String(expenseData.splits.find((row) => row.user_id === memberId)?.amount)));
+          if (exp.split_method === 'percentage' && Object.keys(savedPercentages).length === 0 &&
+            savedAmounts.every((value) => value !== null)) {
+            setPercentSplits(allocationEntries(savedIds, proportionalBasisPoints(savedAmounts as number[])));
+          } else setPercentSplits(savedPercentages);
+          setLegacyIssue(savedSplitIssue(exp.amount, originalCurrency, exp.split_method || 'equal', savedIds, expenseData.splits));
         } else {
           setCurrency(base);
           setPaidBy(ms.find((member) => member.id === user?.id)?.id ?? ms[0]?.id ?? '');
           setCheckedMembers(new Set(ms.map((member) => member.id)));
+          setRemainingMemberId(ms[ms.length - 1]?.id ?? null);
         }
       })
       .catch(() => {
@@ -181,15 +236,17 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
   const amountCents = decimalCents(amount);
   const validAmount = amountCents !== null && amountCents > 0;
   const totalCents = validAmount ? amountCents : 0;
-  const percentPoints = selected.map((member) => decimalCents(percentSplits[member.id] || '0'));
-  const customCents = selected.map((member) => decimalCents(customSplits[member.id] || '0'));
-  const percentTotal = percentPoints.reduce<number>((sum, p) => sum + (p || 0), 0);
-  const customTotal = customCents.reduce<number>((sum, c) => sum + (c || 0), 0);
-  const validPercentValues = percentPoints.every((p) => p !== null && p <= 10_000);
-  const validCustomValues = customCents.every((c) => c !== null);
-  const validSplit = selected.length > 0 && (splitMethod === 'equal'
-    || (splitMethod === 'percentage' && validPercentValues && percentTotal === 10_000)
-    || (splitMethod === 'custom' && validCustomValues && customTotal === totalCents));
+  const selectedIds = selected.map((member) => member.id);
+  const activeAllocation = splitMethod === 'percentage' ? percentSplits : customSplits;
+  const reconciliation = reconcileRemainingShare(
+    selectedIds,
+    activeAllocation,
+    remainingMemberId,
+    splitMethod === 'percentage' ? 10_000 : validAmount ? totalCents : null,
+    splitMethod === 'percentage' ? 10_000 : undefined,
+  );
+  const percentPoints = splitMethod === 'percentage' ? reconciliation.values.map((value) => value ?? 0) : [];
+  const validSplit = selected.length > 0 && (splitMethod === 'equal' || reconciliation.issue === null);
   const validDate = date !== '' && Number.isFinite(new Date(date).getTime());
   const payerMemberIds = [...new Set([...payerOrder, ...members.map((member) => member.id)])].filter((id) => memberById.has(id));
   const contributions = payerMemberIds.map((id) => ({ userId: id, cents: decimalCents(payerAmounts[id] || '0') }));
@@ -202,21 +259,95 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
     ? [{ userId: Number(paidBy), amount: totalCents / 100 }]
     : positiveContributions.map((contribution) => ({ userId: contribution.userId, amount: contribution.cents! / 100 }));
   const payerIds = new Set(payers.map((payer) => payer.userId));
-  const canSubmit = description.trim() !== '' && validAmount && validPayer && validDate && validSplit && fxRate !== null && !attachmentBusy && !attachmentPending;
+  const canSubmit = description.trim() !== '' && validAmount && validPayer && validDate && validSplit && fxRate !== null && !attachmentBusy && !attachmentPending && !legacyIssue;
   const shares = splitMethod === 'equal' ? equalShares(totalCents, selected.length)
-    : splitMethod === 'custom' ? customCents.map((c) => c || 0)
-    : validPercentValues && percentTotal === 10_000
-      ? percentageShares(totalCents, percentPoints.map((p) => p || 0))
-      : percentPoints.map((p) => Math.round(totalCents * (p || 0) / 10_000));
+    : splitMethod === 'custom' ? reconciliation.values.map((value) => value ?? 0)
+    : validSplit ? percentageShares(totalCents, percentPoints) : selected.map(() => 0);
   const formatMoney = (cents: number, code = currency) => formatCurrencyByCode(cents / 100, code);
 
+  // The automatic share is derived, not an editable allocation. Snapshot it
+  // before changing recipients so the previous automatic share stays intact.
+  const snapshotAllocation = (): Record<number, string> => Object.fromEntries(selectedIds.map((id, i) => {
+    const value = reconciliation.values[i];
+    return [id, id === reconciliation.remainingMemberId
+      ? (value === null ? '' : (value / 100).toFixed(2))
+      : activeAllocation[id] ?? ''];
+  }));
+
+  const setActiveAllocation = (values: Record<number, string>) => {
+    if (splitMethod === 'percentage') setPercentSplits(values);
+    else if (splitMethod === 'custom') setCustomSplits(values);
+  };
+
+  const changeSelection = (next: Set<number>) => {
+    const nextIds = [...next].filter((id) => memberById.has(id));
+    if (splitMethod !== 'equal') {
+      if (selectedIds.length === 0) {
+        setActiveAllocation(allocationEntries(nextIds, equalShares(splitMethod === 'percentage' ? 10_000 : totalCents, nextIds.length)));
+        if (splitMethod === 'custom') setSeedCustomOnAmount(!validAmount);
+      } else {
+        const existing = snapshotAllocation();
+        // Re-including a participant must not revive an old hidden allocation.
+        setActiveAllocation(Object.fromEntries(nextIds.map((id) => [id, selectedIds.includes(id) ? existing[id] : '0.00'])));
+      }
+    }
+    setRemainingMemberId(reconciliation.remainingMemberId !== null && next.has(reconciliation.remainingMemberId)
+      ? reconciliation.remainingMemberId : nextIds[nextIds.length - 1] ?? null);
+    setCheckedMembers(new Set(nextIds));
+  };
+
   const toggleMember = (memberId: number) => {
-    setCheckedMembers((prev) => {
-      const next = new Set(prev);
-      if (next.has(memberId)) next.delete(memberId);
-      else next.add(memberId);
-      return next;
-    });
+    const next = new Set(checkedMembers);
+    if (next.has(memberId)) next.delete(memberId);
+    else next.add(memberId);
+    changeSelection(next);
+  };
+
+  const changeRemainingMember = (memberId: number) => {
+    if (!selectedIds.includes(memberId) || memberId === reconciliation.remainingMemberId) return;
+    setActiveAllocation(snapshotAllocation());
+    setRemainingMemberId(memberId);
+  };
+
+  const changeSplitMethod = (nextMethod: SplitMethod) => {
+    if (nextMethod === splitMethod) return;
+    if (nextMethod === 'custom') {
+      const initial = validAmount && validSplit ? shares : equalShares(totalCents, selected.length);
+      setCustomSplits(allocationEntries(selectedIds, initial));
+      setSeedCustomOnAmount(!validAmount);
+    } else {
+      setSeedCustomOnAmount(false);
+      if (nextMethod === 'percentage') {
+        // Equal means even percentages, rather than percentages distorted by
+        // previous cent rounding (especially when splitting tiny bills).
+        const initial = splitMethod === 'custom' && validAmount && validSplit
+          ? proportionalBasisPoints(shares) : equalShares(10_000, selected.length);
+        setPercentSplits(allocationEntries(selectedIds, initial));
+      }
+    }
+    setRemainingMemberId(reconciliation.remainingMemberId);
+    setSplitMethod(nextMethod);
+  };
+
+  const changeAmount = (value: string) => {
+    setAmount(value);
+    const cents = decimalCents(value);
+    if (splitMethod === 'custom' && seedCustomOnAmount && cents !== null && cents > 0 && selectedIds.length > 0) {
+      setCustomSplits(allocationEntries(selectedIds, equalShares(cents, selectedIds.length)));
+      setSeedCustomOnAmount(false);
+    }
+  };
+
+  const changeManualShare = (memberId: number, value: string) => {
+    if (memberId === reconciliation.remainingMemberId) return;
+    setActiveAllocation({ ...activeAllocation, [memberId]: value });
+    if (splitMethod === 'custom') setSeedCustomOnAmount(false);
+  };
+
+  const divideEvenly = () => {
+    setActiveAllocation(allocationEntries(selectedIds,
+      equalShares(splitMethod === 'percentage' ? 10_000 : totalCents, selectedIds.length)));
+    setSeedCustomOnAmount(false);
   };
 
   const handleSubmit = async (event: React.FormEvent) => {
@@ -277,16 +408,14 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
   let splitMessage = '';
   if (selected.length === 0) splitMessage = 'Select at least one person.';
   else if (!validAmount) splitMessage = 'Enter the total expense amount to preview shares.';
-  else if (splitMethod === 'custom') {
-    if (!validCustomValues) splitMessage = 'Enter non-negative amounts with up to 2 decimal places.';
-    else if (customTotal < totalCents) splitMessage = `${formatMoney(totalCents - customTotal)} remaining`;
-    else if (customTotal > totalCents) splitMessage = `${formatMoney(customTotal - totalCents)} over the expense`;
-    else splitMessage = 'Expense fully allocated';
-  } else if (splitMethod === 'percentage') {
-    if (!validPercentValues) splitMessage = 'Use percentages from 0 to 100 with up to 2 decimal places.';
-    else if (percentTotal < 10_000) splitMessage = `${((10_000 - percentTotal) / 100).toFixed(2)}% remaining`;
-    else if (percentTotal > 10_000) splitMessage = `${((percentTotal - 10_000) / 100).toFixed(2)}% over 100%`;
-    else splitMessage = 'Expense fully allocated';
+  else if (splitMethod !== 'equal' && reconciliation.issue === 'invalid') {
+    splitMessage = splitMethod === 'percentage'
+      ? 'Enter percentages from 0 to 100 with up to 2 decimal places.'
+      : 'Enter non-negative amounts with up to 2 decimal places. Use 0 if a person owes nothing.';
+  } else if (splitMethod !== 'equal' && reconciliation.issue === 'overallocated') {
+    splitMessage = splitMethod === 'percentage'
+      ? `${((reconciliation.fixedTotal - 10_000) / 100).toFixed(2)}% over 100%. Reduce a fixed percentage to calculate the remaining share.`
+      : `${formatMoney(reconciliation.fixedTotal - totalCents)} over the expense. Reduce a fixed amount to calculate the remaining share.`;
   } else splitMessage = 'Expense fully allocated';
 
   const splitComplete = validAmount && validSplit;
@@ -341,7 +470,7 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
                       <div className="relative">
                         <span className="absolute inset-y-0 left-3 flex items-center text-sm font-medium text-slate-500" aria-hidden="true">{getCurrencySymbol(currency)}</span>
                         <Input id="expense-amount" className="pl-12 text-lg tabular-nums font-medium h-12" type="number" inputMode="decimal" step="0.01" min="0.01" max={MAX_EXPENSE_AMOUNT} placeholder="0.00"
-                          value={amount} onChange={(e) => setAmount(e.target.value)} required aria-invalid={amount !== '' && !validAmount} aria-describedby={amount !== '' && !validAmount ? 'expense-amount-error' : undefined} />
+                          value={amount} onChange={(e) => changeAmount(e.target.value)} required aria-invalid={amount !== '' && !validAmount} aria-describedby={amount !== '' && !validAmount ? 'expense-amount-error' : undefined} />
                       </div>
                       {amount !== '' && !validAmount && <p id="expense-amount-error" className="text-sm text-red-700">Enter a positive amount with up to 2 decimal places.</p>}
                     </div>
@@ -445,8 +574,8 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
                       <div className="flex justify-between items-center gap-2">
                         <span className="text-xs text-slate-500">{selected.length} of {members.length} selected</span>
                         <div className="flex gap-1">
-                          <Button size="sm" variant="ghost" type="button" onClick={() => setCheckedMembers(new Set(members.map((member) => member.id)))}>Select all</Button>
-                          <Button size="sm" variant="ghost" type="button" onClick={() => setCheckedMembers(new Set())}>Clear</Button>
+                          <Button size="sm" variant="ghost" type="button" onClick={() => changeSelection(new Set([...selectedIds, ...members.map((member) => member.id)]))}>Select all</Button>
+                          <Button size="sm" variant="ghost" type="button" onClick={() => changeSelection(new Set())}>Clear</Button>
                         </div>
                       </div>
                       <div className="border rounded-lg divide-y overflow-hidden">
@@ -465,7 +594,7 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
                       <div role="group" aria-labelledby="split-method-label" className="grid grid-cols-3 gap-1.5 sm:gap-2">
                         {methods.map((method) => (
                           <Button key={method.id} type="button" variant={splitMethod === method.id ? 'default' : 'outline'}
-                            aria-pressed={splitMethod === method.id} onClick={() => setSplitMethod(method.id)} className="whitespace-normal min-w-0 h-auto min-h-10 px-2 py-2">{method.label}</Button>
+                            aria-pressed={splitMethod === method.id} onClick={() => changeSplitMethod(method.id)} className="whitespace-normal min-w-0 h-auto min-h-10 px-2 py-2">{method.label}</Button>
                         ))}
                       </div>
                       <p className="text-xs leading-relaxed text-slate-500">{methods.find((method) => method.id === splitMethod)?.description}</p>
@@ -475,42 +604,72 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
                         <h3 className="text-sm font-semibold">Split preview</h3>
                         {selected.length > 0 && splitMethod !== 'equal' && (
                           <Button variant="outline" size="sm" type="button" disabled={splitMethod === 'custom' && !validAmount}
-                            onClick={() => {
-                              const values = equalShares(splitMethod === 'custom' ? totalCents : 10_000, selected.length);
-                              const entries = Object.fromEntries(selected.map((member, i) => [member.id, (values[i] / 100).toFixed(2)]));
-                              if (splitMethod === 'custom') setCustomSplits(entries);
-                              else setPercentSplits(entries);
-                            }}>Divide evenly</Button>
+                            onClick={divideEvenly}>Divide evenly</Button>
                         )}
                       </div>
+                      {legacyIssue && (
+                        <div className="rounded-md border border-amber-300 bg-amber-50 text-amber-900 p-3 space-y-2" role="alert">
+                          <p className="text-sm font-semibold">Saved split needs review</p>
+                          <p className="text-xs leading-relaxed">{legacyIssue} Review the proposed shares below. The existing expense will not change until you confirm and save it.</p>
+                          <Button type="button" size="sm" variant="outline" disabled={!splitComplete} onClick={() => setLegacyIssue('')}>Confirm reviewed split</Button>
+                        </div>
+                      )}
+                      {splitMethod !== 'equal' && selected.length > 0 && (
+                        <div className="rounded-md border bg-white p-3 space-y-2">
+                          <Label htmlFor="remaining-share-member">Remaining share</Label>
+                          <select id="remaining-share-member" className={selectClassName}
+                            value={reconciliation.remainingMemberId ?? ''} disabled={selected.length === 1}
+                            onChange={(event) => changeRemainingMember(Number(event.target.value))}>
+                            {selected.map((member) => <option key={member.id} value={member.id}>{member.name}</option>)}
+                          </select>
+                          <p id="remaining-share-help" className="text-xs leading-relaxed text-slate-600">This person’s share adjusts automatically so the total equals {splitMethod === 'percentage' ? '100%' : 'the bill'}. Edit the other shares or choose a different person.</p>
+                        </div>
+                      )}
                       {selected.map((member, i) => (
                         <div key={member.id} className="flex flex-wrap items-center gap-2 text-sm">
                           {splitMethod === 'equal' ? (
                             <span className="flex-1 min-w-[5rem] break-words">{member.name}</span>
                           ) : (
-                            <Label htmlFor={`split-${member.id}`} className="flex-1 min-w-[5rem] break-words font-normal">{member.name}<span className="sr-only"> {splitMethod === 'percentage' ? 'percentage' : 'amount'}</span></Label>
+                            <div className="flex-1 min-w-[5rem] break-words">
+                              <Label htmlFor={`split-${member.id}`} className="font-normal">{member.name}<span className="sr-only"> {splitMethod === 'percentage' ? 'percentage' : 'amount'}</span></Label>
+                              {member.id === reconciliation.remainingMemberId && <p className="text-xs text-slate-600 mt-0.5 font-medium">Auto · remaining share</p>}
+                            </div>
                           )}
                           {splitMethod === 'percentage' && (
                             <div className="flex items-center gap-1">
-                              <Input id={`split-${member.id}`} type="number" inputMode="decimal" step="0.01" min="0" max="100" placeholder="0"
-                                className="w-20 h-10 tabular-nums text-right" value={percentSplits[member.id] || ''}
-                                onChange={(e) => setPercentSplits((prev) => ({ ...prev, [member.id]: e.target.value }))} />
+                              <Input id={`split-${member.id}`} type="number" inputMode="decimal" step="0.01" min="0" max="100"
+                                placeholder={member.id === reconciliation.remainingMemberId ? '—' : '0.00'}
+                                readOnly={member.id === reconciliation.remainingMemberId}
+                                aria-describedby={member.id === reconciliation.remainingMemberId ? 'remaining-share-help' : undefined}
+                                aria-invalid={reconciliation.invalidMemberIds.includes(member.id)}
+                                className={`w-20 h-10 tabular-nums text-right ${member.id === reconciliation.remainingMemberId ? 'bg-slate-100' : ''}`}
+                                value={member.id === reconciliation.remainingMemberId
+                                  ? (reconciliation.values[i] === null ? '' : (reconciliation.values[i]! / 100).toFixed(2))
+                                  : percentSplits[member.id] ?? ''}
+                                onChange={(e) => changeManualShare(member.id, e.target.value)} />
                               <span className="text-slate-500">%</span>
                             </div>
                           )}
                           {splitMethod === 'custom' ? (
                             <div className="flex items-center gap-1">
                               <span className="text-slate-500" aria-hidden="true">{getCurrencySymbol(currency)}</span>
-                              <Input id={`split-${member.id}`} type="number" inputMode="decimal" step="0.01" min="0" max={MAX_EXPENSE_AMOUNT} placeholder="0.00"
-                                className="w-28 h-10 tabular-nums text-right" value={customSplits[member.id] || ''}
-                                onChange={(e) => setCustomSplits((prev) => ({ ...prev, [member.id]: e.target.value }))} />
+                              <Input id={`split-${member.id}`} type="number" inputMode="decimal" step="0.01" min="0" max={MAX_EXPENSE_AMOUNT}
+                                placeholder={member.id === reconciliation.remainingMemberId ? '—' : '0.00'}
+                                readOnly={member.id === reconciliation.remainingMemberId}
+                                aria-describedby={member.id === reconciliation.remainingMemberId ? 'remaining-share-help' : undefined}
+                                aria-invalid={reconciliation.invalidMemberIds.includes(member.id)}
+                                className={`w-28 h-10 tabular-nums text-right ${member.id === reconciliation.remainingMemberId ? 'bg-slate-100' : ''}`}
+                                value={member.id === reconciliation.remainingMemberId
+                                  ? (reconciliation.values[i] === null ? '' : (reconciliation.values[i]! / 100).toFixed(2))
+                                  : customSplits[member.id] ?? ''}
+                                onChange={(e) => changeManualShare(member.id, e.target.value)} />
                             </div>
-                          ) : <span className="min-w-[4rem] text-right tabular-nums font-medium">{formatMoney(shares[i])}</span>}
+                          ) : <span className="ml-auto min-w-[4rem] text-right tabular-nums font-medium">{validAmount && (splitMethod === 'equal' || validSplit) ? formatMoney(shares[i]) : '—'}</span>}
                         </div>
                       ))}
                       <div className="border-t pt-3 space-y-2 text-sm" aria-live="polite">
-                        {splitMethod === 'percentage' && <p className="flex justify-between gap-2 text-slate-600"><span>Percentage total</span><span className="tabular-nums font-medium">{(percentTotal / 100).toFixed(2)}%</span></p>}
-                        <p className="flex justify-between gap-2 font-semibold"><span>Allocated</span><span className="tabular-nums">{formatMoney(shares.reduce((sum, share) => sum + share, 0))} / {formatMoney(totalCents)}</span></p>
+                        {splitMethod === 'percentage' && <p className="flex justify-between gap-2 text-slate-600"><span>Percentage total</span><span className="tabular-nums font-medium">{(reconciliation.total / 100).toFixed(2)}%</span></p>}
+                        <p className="flex justify-between gap-2 font-semibold"><span>Allocated</span><span className="tabular-nums">{!validAmount || (splitMethod === 'percentage' && !validSplit) ? '—' : formatMoney(shares.reduce((sum, share) => sum + share, 0))} / {validAmount ? formatMoney(totalCents) : '—'}</span></p>
                         <p className={`flex items-start gap-1.5 text-xs font-medium ${splitComplete ? 'text-emerald-700' : validAmount || selected.length === 0 ? 'text-amber-800' : 'text-slate-500'}`}>
                           {splitComplete ? <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" /> : <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />}{splitMessage}
                         </p>
