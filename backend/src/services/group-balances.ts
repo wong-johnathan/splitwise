@@ -1,4 +1,5 @@
 import { query } from '../db/pool';
+import { expensePayerCTEs } from './expense-payers';
 
 interface BalanceRow {
   group_id: number;
@@ -16,7 +17,7 @@ interface BalanceRow {
  * they have never paid in.
  */
 export const GROUP_BALANCES_SQL = `
-  WITH split_shares AS (
+  WITH ${expensePayerCTEs('e.group_id = ANY($1::int[])')}, split_shares AS (
     SELECT e.group_id, es.user_id, e.id AS expense_id,
            COALESCE(e.currency, g.base_currency) AS currency,
            es.amount, e.amount AS expense_amount,
@@ -35,10 +36,7 @@ export const GROUP_BALANCES_SQL = `
       ELSE 0 END AS base_amount
     FROM split_shares
   ), ledger AS (
-    SELECT e.group_id, e.paid_by AS user_id, COALESCE(e.currency, g.base_currency) AS currency,
-           e.amount, COALESCE(e.amount_in_base, e.amount) AS base_amount
-    FROM expenses e JOIN groups g ON g.id = e.group_id
-    WHERE e.group_id = ANY($1::int[])
+    SELECT group_id, user_id, currency, amount, base_amount FROM converted_payers
     UNION ALL
     SELECT group_id, user_id, currency, -amount, -base_amount FROM converted_splits
     UNION ALL

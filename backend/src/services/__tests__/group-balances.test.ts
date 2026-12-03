@@ -1,6 +1,7 @@
 import { Client } from 'pg';
 import { GROUP_BALANCES_SQL, getGroupBalances } from '../group-balances';
 import { query } from '../../db/pool';
+import { expensePayerCTEs } from '../expense-payers';
 
 jest.mock('../../db/pool', () => ({ query: jest.fn() }));
 
@@ -41,12 +42,16 @@ const testDatabaseUrl = process.env.GROUP_BALANCE_TEST_DATABASE_URL;
       CREATE TEMP TABLE group_members (group_id int, user_id int);
       CREATE TEMP TABLE expenses (id int, group_id int, paid_by int, currency text, amount numeric, amount_in_base numeric);
       CREATE TEMP TABLE expense_splits (id int, expense_id int, user_id int, amount numeric);
+      CREATE TEMP TABLE expense_payers (id int, expense_id int, user_id int, amount numeric);
       CREATE TEMP TABLE payments (group_id int, from_user int, to_user int, currency text, amount numeric, amount_in_base numeric);
-      INSERT INTO groups VALUES (1, 'EUR'), (2, 'SGD');
+      INSERT INTO groups VALUES (1, 'EUR'), (2, 'SGD'), (3, 'EUR'), (4, 'EUR');
       INSERT INTO users VALUES (1, 'Alice'), (2, 'Bob'), (3, 'Charlie'), (4, 'Dana');
-      INSERT INTO group_members VALUES (1,1), (1,2), (1,3), (1,4), (2,2);
-      INSERT INTO expenses VALUES (1, 1, 1, 'SGD', 100, 70), (2, 1, 2, 'USD', 3.01, 2);
-      INSERT INTO expense_splits VALUES (1,1,2,50), (2,1,3,50), (3,2,1,1.01), (4,2,2,1), (5,2,3,1);
+      INSERT INTO group_members VALUES (1,1), (1,2), (1,3), (1,4), (2,2), (3,1), (3,2), (3,3), (4,1), (4,2);
+      INSERT INTO expenses VALUES (1, 1, 1, 'SGD', 100, 70), (2, 1, 2, 'USD', 3.01, 2),
+        (3, 3, 1, 'USD', 10.01, 8.01), (4, 4, 2, 'USD', 0.03, 0.01);
+      INSERT INTO expense_splits VALUES (1,1,2,50), (2,1,3,50), (3,2,1,1.01), (4,2,2,1), (5,2,3,1),
+        (6,3,1,3.33), (7,3,2,3.34), (8,3,3,3.34), (9,4,1,0.01), (10,4,2,0.02);
+      INSERT INTO expense_payers VALUES (1,3,1,6.01), (2,3,2,4), (3,4,2,0.02), (4,4,1,0.01);
       INSERT INTO payments VALUES (1, 3, 1, 'EUR', 10, 10);
     `);
   });
@@ -69,5 +74,21 @@ const testDatabaseUrl = process.env.GROUP_BALANCE_TEST_DATABASE_URL;
     const { rows: dashboardRows } = await client.query(GROUP_BALANCES_SQL, [[1, 2], 2]);
     expect(dashboardRows.every(r => r.user_id === 2)).toBe(true);
     expect(Number(dashboardRows.find(r => r.group_id === 1).base_balance)).toBe(-33.66);
+  });
+  it('credits each payer once and reconciles all native and converted cents', async () => {
+    const { rows } = await client.query(GROUP_BALANCES_SQL, [[3, 4], null]);
+    const multiPayerBalances = rows.filter(row => row.group_id === 3);
+    expect(multiPayerBalances.map(row => [row.user_id, Number(row.net_balance), Number(row.base_balance)]))
+      .toEqual([[1, 2.68, 2.14], [2, 0.66, 0.53], [3, -3.34, -2.67]]);
+    expect(multiPayerBalances.reduce((total, row) => total + Math.round(Number(row.base_balance) * 100), 0)).toBe(0);
+    // When each member paid exactly their own split, differing payer row order
+    // cannot introduce an artificial one-cent debt.
+    expect(rows.filter(row => row.group_id === 4).every(row => Number(row.base_balance) === 0)).toBe(true);
+    const { rows: payerRows } = await client.query(
+      `WITH ${expensePayerCTEs('e.id = $1')} SELECT user_id, amount, base_amount FROM converted_payers ORDER BY payer_id`,
+      [3]
+    );
+    expect(payerRows.map(row => [row.user_id, Number(row.amount), Number(row.base_amount)]))
+      .toEqual([[1, 6.01, 4.81], [2, 4, 3.2]]);
   });
 });

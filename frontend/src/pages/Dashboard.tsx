@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import {
-  AlertCircle, ArrowDownLeft, ArrowUpRight, ChevronRight, Plus, Search, Users, Wallet,
+  AlertCircle, Archive, ArrowDownLeft, ArrowUpRight, ChevronRight, Plus, Search, Users, Wallet,
 } from 'lucide-react';
 import { api } from '@/api/client';
 import { Button } from '@/components/ui/button';
@@ -19,6 +19,7 @@ interface GroupSummary {
   member_count: string;
   base_currency: string;
   balance: number;
+  archived_at?: string | null;
 }
 
 const filters = [
@@ -56,7 +57,11 @@ function BalanceOverview({ groups }: { groups: GroupSummary[] }) {
         <Wallet className="h-5 w-5 text-slate-500" aria-hidden="true" />
         <h2 id="balance-overview" className="font-semibold text-lg text-slate-900">Balance overview</h2>
       </div>
-      <p className="text-sm text-slate-500 mb-3">Your net balances across groups, by currency.</p>
+      <p className="text-sm text-slate-500 mb-3">
+        {groups.some(group => group.archived_at)
+          ? 'Your net balances across active and archived groups, by currency.'
+          : 'Your net balances across groups, by currency.'}
+      </p>
       <div className={`grid gap-3 ${currencyTotals.size > 1 ? 'md:grid-cols-2' : ''}`}>
         {currencyTotals.size === 0 ? (
           <Card>
@@ -116,6 +121,7 @@ export default function Dashboard() {
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<BalanceFilter>('all');
+  const [scope, setScope] = useState<'active' | 'archived'>('active');
   const navigate = useNavigate();
 
   useEffect(() => {
@@ -136,8 +142,16 @@ export default function Dashboard() {
     return () => { active = false; };
   }, [loadAttempt]);
 
+  const activeCount = groups.filter((group) => !group.archived_at).length;
+  const archivedCount = groups.length - activeCount;
+  const scopedGroups = groups.filter((group) => scope === 'archived' ? !!group.archived_at : !group.archived_at);
+  const switchScope = (next: 'active' | 'archived') => {
+    setScope(next);
+    setFilter('all');
+    setSearch('');
+  };
   const query = search.trim().toLocaleLowerCase();
-  const visibleGroups = groups.filter((group) => {
+  const visibleGroups = scopedGroups.filter((group) => {
     const matchesSearch = !query || [group.name, group.description || ''].some((text) => text.toLocaleLowerCase().includes(query));
     const balance = balanceInCents(group);
     const matchesFilter =
@@ -185,7 +199,7 @@ export default function Dashboard() {
                 <div>
                   <h2 id="your-groups" className="text-xl font-bold tracking-tight text-slate-900">Your Groups</h2>
                   <p className="text-sm text-slate-500">
-                    {groups.length === 0 ? 'Start sharing expenses with friends.' : `${groups.length} group${groups.length === 1 ? '' : 's'}`}
+                    {groups.length === 0 ? 'Start sharing expenses with friends.' : `${scopedGroups.length} ${scope} group${scopedGroups.length === 1 ? '' : 's'}`}
                   </p>
                 </div>
                 <Button onClick={() => navigate('/groups/new')} className="shrink-0 gap-2 h-11">
@@ -194,12 +208,43 @@ export default function Dashboard() {
                 </Button>
               </div>
 
+              {groups.length > 0 && (
+                <div className="mb-4 flex max-w-full w-fit rounded-lg border bg-slate-100 p-1 gap-1" role="group" aria-label="Group visibility">
+                  {([
+                    ['active', `Active (${activeCount})`],
+                    ['archived', `Archived (${archivedCount})`],
+                  ] as const).map(([value, label]) => (
+                    <button
+                      key={value}
+                      type="button"
+                      aria-pressed={scope === value}
+                      onClick={() => switchScope(value)}
+                      className={`inline-flex items-center gap-1.5 rounded-md px-3 py-2 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${scope === value ? 'bg-white shadow-sm text-slate-900' : 'text-slate-600 hover:text-slate-900'}`}
+                    >
+                      {value === 'archived' && <Archive className="h-4 w-4" aria-hidden="true" />}
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              )}
               {groups.length === 0 ? (
                 <Card>
                   <EmptyState
                     title="No groups yet"
                     description="Create your first group to start splitting expenses with friends!"
                     action={<Button onClick={() => navigate('/groups/new')}>Create Your First Group</Button>}
+                  />
+                </Card>
+              ) : scopedGroups.length === 0 ? (
+                <Card>
+                  <EmptyState
+                    title={scope === 'active' ? 'No active groups' : 'No archived groups'}
+                    description={scope === 'active' ? 'Your archived groups are still available to review or settle up.' : 'Groups archived by their owner will appear here.'}
+                    action={
+                      <Button variant="outline" onClick={() => switchScope(scope === 'active' ? 'archived' : 'active')}>
+                        {scope === 'active' ? 'View archived groups' : 'View active groups'}
+                      </Button>
+                    }
                   />
                 </Card>
               ) : (
@@ -234,7 +279,7 @@ export default function Dashboard() {
 
                   {(query || filter !== 'all') && (
                     <p className="mb-3 text-sm text-slate-600" role="status">
-                      Showing {visibleGroups.length} of {groups.length} groups
+                      Showing {visibleGroups.length} of {scopedGroups.length} {scope} groups
                     </p>
                   )}
 
@@ -263,12 +308,13 @@ export default function Dashboard() {
                             >
                               <div className="min-w-0 flex items-start gap-3">
                                 <div className="h-10 w-10 rounded-lg bg-slate-100 flex items-center justify-center shrink-0 text-slate-600">
-                                  <Users className="h-5 w-5" aria-hidden="true" />
+                                  {group.archived_at ? <Archive className="h-5 w-5" aria-hidden="true" /> : <Users className="h-5 w-5" aria-hidden="true" />}
                                 </div>
                                 <div className="min-w-0 flex-1">
                                   <h3 className="font-semibold text-slate-900 break-words leading-tight">{group.name}</h3>
                                   <p className="text-sm text-slate-500 mt-1">
                                     {group.member_count} member{Number(group.member_count) !== 1 ? 's' : ''}
+                                    {group.archived_at && ' · Archived'}
                                   </p>
                                   {group.description && (
                                     <p className="mt-2 line-clamp-2 break-words text-sm text-slate-600">{group.description}</p>

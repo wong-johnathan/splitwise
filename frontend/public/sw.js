@@ -1,4 +1,4 @@
-const CACHE_NAME = 'spliteasy-v1';
+const CACHE_NAME = 'spliteasy-v2';
 const STATIC_ASSETS = [
   '/',
   '/manifest.json',
@@ -35,8 +35,10 @@ self.addEventListener('fetch', (event) => {
   // Only handle GET requests
   if (event.request.method !== 'GET') return;
 
-  // API calls: network only (no caching)
-  if (event.request.url.includes('/api/')) {
+  // Private API and invitation navigation: network only. A share token must
+  // not become a cached navigation key.
+  const url = new URL(event.request.url);
+  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/join/')) {
     return;
   }
 
@@ -44,7 +46,7 @@ self.addEventListener('fetch', (event) => {
     fetch(event.request)
       .then((response) => {
         // Cache successful responses
-        if (response.status === 200) {
+        if (response.status === 200 && !response.headers.get('Cache-Control')?.includes('no-store')) {
           const clone = response.clone();
           caches.open(CACHE_NAME).then((cache) => {
             cache.put(event.request, clone);

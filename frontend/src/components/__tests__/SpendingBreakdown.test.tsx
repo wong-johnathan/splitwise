@@ -39,4 +39,14 @@ describe('SpendingBreakdown', () => {
     expect(screen.getByText('1 expense excluded because its conversion is unavailable.')).toBeInTheDocument();
     expect(screen.getAllByText('S$5.00').length).toBeGreaterThan(0);
   });
+
+  it('attributes spending to each actual payer using converted contributions', () => {
+    render(<SpendingBreakdown expenses={[{ ...expenses[0], payers: [
+      { user_id: 1, name: 'Alice', amount: 300, amount_in_base: 3 },
+      { user_id: 2, name: 'Bob', amount: 700, amount_in_base: 7 },
+    ] }]} baseCurrency="SGD" />);
+    fireEvent.click(screen.getByRole('button', { name: 'By Person' }));
+    expect(screen.getByText('Alice').closest('li')).toHaveTextContent('S$3.00');
+    expect(screen.getByText('Bob').closest('li')).toHaveTextContent('S$7.00');
+  });
 });

@@ -28,9 +28,10 @@ router.post('/', async (req: AuthRequest, res) => {
       `SELECT g.base_currency, g.multi_currency FROM group_members gm
        JOIN groups g ON g.id = gm.group_id
        WHERE gm.group_id = $1 AND gm.user_id IN ($2, $3)
+         AND EXISTS (SELECT 1 FROM group_members requester WHERE requester.group_id = g.id AND requester.user_id = $4)
        GROUP BY g.id
        HAVING COUNT(*) = 2`,
-      [groupId, payer, toUser]
+      [groupId, payer, toUser, req.userId]
     );
     if (memberCheck.rows.length === 0) {
       return res.status(403).json({ error: 'Both users must be group members' });
@@ -79,6 +80,8 @@ router.get('/', async (req: AuthRequest, res) => {
     if (isNaN(groupId)) {
       return res.status(400).json({ error: 'groupId query parameter is required' });
     }
+    const membership = await query('SELECT 1 FROM group_members WHERE group_id = $1 AND user_id = $2', [groupId, req.userId]);
+    if (!membership.rows.length) return res.status(404).json({ error: 'Group not found' });
 
     const result = await query(
       `SELECT p.*, fu.name AS from_name, fu.email AS from_email, tu.name AS to_name, tu.email AS to_email
@@ -111,7 +114,7 @@ router.delete('/:id', async (req: AuthRequest, res) => {
     }
 
     // Get the group_id before deleting (needed for broadcast)
-    const getGroup = await query('SELECT group_id FROM payments WHERE id = $1', [paymentId]);
+    const getGroup = await query('SELECT p.group_id FROM payments p JOIN group_members gm ON gm.group_id = p.group_id AND gm.user_id = $2 WHERE p.id = $1', [paymentId, req.userId]);
     if (getGroup.rows.length === 0) {
       return res.status(404).json({ error: 'Payment not found' });
     }
@@ -166,10 +169,11 @@ router.put('/:id', async (req: AuthRequest, res) => {
       `SELECT p.*, fu.name AS from_name, tu.name AS to_name, g.base_currency, g.multi_currency
        FROM payments p
        JOIN groups g ON g.id = p.group_id
+       JOIN group_members gm ON gm.group_id = p.group_id AND gm.user_id = $2
        JOIN users fu ON fu.id = p.from_user
        JOIN users tu ON tu.id = p.to_user
        WHERE p.id = $1`,
-      [paymentId]
+      [paymentId, req.userId]
     );
 
     if (existing.rows.length === 0) {

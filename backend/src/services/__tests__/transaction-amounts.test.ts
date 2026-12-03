@@ -1,10 +1,27 @@
-import { expenseSplits, positiveMoneyCents, transactionCurrency } from '../transaction-amounts';
+import { expensePayers, expenseSplits, positiveMoneyCents, transactionCurrency } from '../transaction-amounts';
 import { getRate } from '../exchange-rate';
 jest.mock('../exchange-rate', () => ({ getRate: jest.fn() }));
 const mockGetRate = getRate as jest.Mock;
 
 describe('transaction amounts', () => {
   beforeEach(() => mockGetRate.mockReset());
+
+  it('supports legacy single payer and exact multi-payer contributions', () => {
+    expect(expensePayers(1000, [1, 2], 1, undefined)).toEqual([{ userId: 1, amount: 10 }]);
+    expect(expensePayers(1000, [1, 2], undefined, [
+      { userId: 2, amount: 6.67 }, { userId: 1, amount: 3.33 },
+    ])).toEqual([{ userId: 2, amount: 6.67 }, { userId: 1, amount: 3.33 }]);
+  });
+
+  it('rejects duplicate, invalid or incomplete payer contributions', () => {
+    const validate = (payers: unknown) => expensePayers(1000, [1, 2], 1, payers);
+    expect(() => validate([])).toThrow('Select at least one payer');
+    expect(() => validate([{ userId: 1, amount: 5 }, { userId: 1, amount: 5 }])).toThrow('unique group members');
+    expect(() => validate([{ userId: 3, amount: 10 }])).toThrow('unique group members');
+    expect(() => validate([{ userId: 1, amount: 0 }, { userId: 2, amount: 10 }])).toThrow('positive number');
+    expect(() => validate([{ userId: 1, amount: 10.01 }])).toThrow('Payer amounts must add up');
+    expect(() => validate([{ userId: 1, amount: 9.99 }])).toThrow('Payer amounts must add up');
+  });
 
   it('uses exact cent arithmetic for equal splits and retains zero shares', () => {
     expect(expenseSplits(100, 'equal', [1, 2, 3], [1, 2, 3], undefined)).toEqual([

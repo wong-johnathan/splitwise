@@ -58,13 +58,7 @@ On first run this builds the backend and frontend images, pulls PostgreSQL and R
 docker compose exec backend npm run seed
 ```
 
-This creates three users and a shared group with expenses:
-
-| User | Email | Password |
-|------|-------|----------|
-| Alice | `alice@test.com` | `password123` |
-| Bob | `bob@test.com` | `password123` |
-| Charlie | `charlie@test.com` | `password123` |
+This creates three sample users (`alice@test.com`, `bob@test.com`, `charlie@test.com`) and a shared group with expenses in the local development database. Production sign-in uses Google; these seed accounts are for disposable development/testing, not password login.
 
 ### 3. Open the app
 
@@ -90,7 +84,7 @@ Click into a group → **Add Expense**.
 - **Percentages**: assign percentages that add up to 100%.
 - **Exact amounts**: manually assign how much each selected person owes.
 
-A live split preview shows each member’s actual share, including rounding to cents. Multi-currency groups show the transaction currency and its converted base-currency amount.
+A live split preview shows each member’s actual share, including rounding to cents. Use **Multiple payers** when more than one person contributes to the bill. Payer contributions must add up to the expense total, independently of each participant’s share. Attach up to five JPEG, PNG or PDF receipts (maximum 5 MiB each) while adding or editing the expense. Multi-currency groups show the transaction currency and its converted base-currency amount.
 
 ### 4. View balances
 
@@ -101,7 +95,14 @@ The group detail page shows:
 
 ### 5. Settle up
 
-Click **Settle Up** → select a debt → record the payment. A preview shows the payment direction, amount, and any remaining or excess balance. Payment history is recorded with its actual settlement date and currency.
+Click **Settle Up** → select a debt → record the payment. A preview shows the payment direction, amount, and any remaining or excess balance. Payment history is recorded with its actual settlement date and currency. A creditor can send a manual in-app reminder to a debtor who has opted in. Manage reminder preferences and read notifications from the bell in the navigation. No email or SMS service is required.
+
+### 6. Group tools
+
+- **Export CSV** downloads the complete expense and settlement history, including currency, conversion, payers and split details. **Settlement summary** gives you text to copy and share manually.
+- In **Group Settings**, the owner can create a revocable invitation link that expires after seven days. Recipients sign in and explicitly choose to join. The owner can also archive or restore a group; archive preserves its history and balances, revokes its invitation and pauses its recurring schedules. Archived groups appear in the dashboard's Archived view.
+- **Recurring expenses**: choose an existing expense as a snapshot, a weekly/monthly/yearly cadence and the next date. The server generates due copies automatically, preserving selected participants, payer contributions and the recorded FX rate. Pause, reschedule or delete a schedule without deleting its generated expenses. Dates are UTC; resume an overdue or archived schedule with a new future date to avoid backdated copies.
+- Switch **System / Light / Dark** from the navigation. The preference is stored on your device.
 
 ---
 
@@ -218,13 +219,15 @@ npm install
 BACKEND_PROXY_TARGET=http://localhost:4000 npm run dev
 ```
 
+For local Playwright tests against a disposable database, start the backend with `ENABLE_TEST_AUTH=true`. Never enable test authentication in a real deployment.
+
 ### Adding a migration
 
-1. Add a new SQL file in `backend/src/db/migrations/`
-2. The `init.sql` only runs on first DB creation. For subsequent migrations, run manually:
+1. Add a numbered SQL file in `backend/src/db/migrations/`.
+2. Migrations 006 and later run transactionally once, before the backend begins listening. Legacy migrations 002–005 are verified on startup. You can apply all migrations manually with the backend command:
 
 ```bash
-docker compose exec -T postgres psql -U spliteasy < backend/src/db/migrations/<your-migration>.sql
+docker compose exec backend npm run migrate
 ```
 
 ---
@@ -236,6 +239,7 @@ docker compose exec -T postgres psql -U spliteasy < backend/src/db/migrations/<y
 | `DATABASE_URL` | `postgres://spliteasy:spliteasy_dev@postgres:5432/spliteasy` | PostgreSQL connection string |
 | `REDIS_URL` | `redis://redis:6379` | Redis connection string |
 | `JWT_SECRET` | `dev-secret-do-not-use-in-production` | JWT signing key (change in production!) |
+| `ENABLE_TEST_AUTH` | `false` | Explicitly enable disposable test identities for local browser tests/CI only; unavailable in production |
 | `PORT` | `4000` | Backend listen port |
 
 ---
@@ -279,18 +283,19 @@ Key tables:
 
 - [x] Google OAuth
 - [x] Real-time updates via WebSockets
-- [ ] Receipt photo uploads
-- [ ] Recurring expenses (rent, subscriptions)
+- [x] Receipt photo/PDF attachments
+- [x] Recurring expenses (rent, subscriptions)
 - [x] Spending breakdown charts
 - [x] Multi-currency with FX rates
 - [x] Search and balance filters, transaction search and settlement filters
 - [x] Accurate split and settlement previews
-- [ ] Email invite system
-- [ ] Dark mode
-- [ ] Export to CSV
-- [ ] Payment reminders and notifications
-- [ ] Group archiving and non-group expenses
-- [ ] Flexible multiple-payer expenses
+- [x] Expiring, revocable group invitation links
+- [x] System/light/dark appearance
+- [x] Export to CSV and copyable settlement summaries
+- [x] Opt-in in-app payment reminders and inbox
+- [x] Group archiving and restoration
+- [ ] Non-group expenses
+- [x] Flexible multiple-payer expenses
 
 ---
 

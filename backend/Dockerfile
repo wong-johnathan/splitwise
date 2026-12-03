@@ -15,6 +15,7 @@ COPY . .
 RUN npm run build
 RUN cp -r src/db/migrations dist/migrations
 RUN npm prune --omit=dev && rm -rf src/ tests/
+ENV NODE_ENV=production
 USER appuser
 EXPOSE 4000
 CMD ["node", "dist/index.js"]

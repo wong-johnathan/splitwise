@@ -11,7 +11,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+export async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = localStorage.getItem('token');
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -73,7 +73,7 @@ export const api = {
     request<{ expenses: any[] }>(`/api/expenses?groupId=${groupId}`),
 
   getExpense: (id: number) =>
-    request<{ expense: any; splits: any[] }>(`/api/expenses/${id}`),
+    request<{ expense: any; splits: any[]; payers?: { user_id: number; name: string; amount: number }[] }>(`/api/expenses/${id}`),
 
   createExpense: (data: {
     groupId: number;
@@ -81,6 +81,7 @@ export const api = {
     amount: number;
     splitMethod?: string;
     paidBy?: number;
+    payers?: { userId: number; amount: number }[];
     splits?: { userId: number; amount: number; percentage?: number }[];
     memberIds?: number[];
     date?: string;
@@ -97,6 +98,7 @@ export const api = {
     amount: number;
     splitMethod?: string;
     paidBy?: number;
+    payers?: { userId: number; amount: number }[];
     splits?: { userId: number; amount: number; percentage?: number }[];
     memberIds?: number[];
     date?: string;

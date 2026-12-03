@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { api } from '@/api/client';
+import { receiptApi } from '@/api/receipts';
 import NewExpense from '../NewExpense';
 import EditExpense from '../EditExpense';
 
@@ -16,6 +17,11 @@ vi.mock('@/api/client', () => ({
   },
   ApiError: class ApiError extends Error {},
 }));
+
+vi.mock('@/api/receipts', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@/api/receipts')>();
+  return { ...original, receiptApi: { list: vi.fn(), upload: vi.fn(), download: vi.fn(), remove: vi.fn() } };
+});
 
 vi.mock('@/hooks/use-auth', () => ({ useAuth: () => ({ user: { id: 2, name: 'Ben' } }) }));
 vi.mock('@/components/layout/Navbar', () => ({ default: () => null }));
@@ -48,7 +54,8 @@ describe('Expense forms', () => {
     vi.mocked(api.getGroup).mockResolvedValue(group());
     vi.mocked(api.getCategories).mockResolvedValue({ categories: [] });
     vi.mocked(api.getCurrencies).mockResolvedValue({ currencies: [{ code: 'EUR', rate: 1 }, { code: 'USD', rate: 0.8 }] });
-    vi.mocked(api.createExpense).mockResolvedValue({ expense: {}, splits: [] });
+    vi.mocked(api.createExpense).mockResolvedValue({ expense: { id: 8 }, splits: [] });
+    vi.mocked(receiptApi.list).mockResolvedValue({ receipts: [] });
     vi.mocked(api.updateExpense).mockResolvedValue({ expense: {}, splits: [] });
   });
   afterEach(cleanup);
@@ -157,6 +164,79 @@ describe('Expense forms', () => {
     fireEvent.change(screen.getByLabelText(/date & time/i), { target: { value: '' } });
     expect(screen.getByRole('button', { name: 'Add Expense' })).toBeDisabled();
     expect(api.createExpense).not.toHaveBeenCalled();
+  });
+
+  it('requires multiple actual payer contributions to total the expense', async () => {
+    renderExpense();
+    await fillBasics('10.01');
+    fireEvent.click(screen.getByRole('button', { name: 'Multiple people' }));
+    fireEvent.change(screen.getByLabelText('Alice paid amount'), { target: { value: '4' } });
+    fireEvent.change(screen.getByLabelText('Ben paid amount'), { target: { value: '6' } });
+    const contribution = screen.getByRole('region', { name: 'Payment contributions' });
+    expect(within(contribution).getByText(/€0.01 remaining/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Add Expense' })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('Ben paid amount'), { target: { value: '6.01' } });
+    expect(within(contribution).getByText(/payment fully accounted for/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Add Expense' }));
+    await waitFor(() => expect(api.createExpense).toHaveBeenCalledWith(expect.objectContaining({
+      payers: [{ userId: 2, amount: 6.01 }, { userId: 1, amount: 4 }],
+      memberIds: [1, 2, 3],
+    })));
+  });
+
+  it('loads and preserves multiple payer contributions when editing', async () => {
+    vi.mocked(api.getExpense).mockResolvedValue({
+      expense: { group_id: 1, description: 'Hotel', amount: 12, paid_by: 3, split_method: 'equal', currency: 'EUR', payers: [
+        { user_id: 3, name: 'Cara', amount: 5 }, { user_id: 1, name: 'Alice', amount: 7 },
+      ] },
+      splits: [{ user_id: 1, amount: 6 }, { user_id: 2, amount: 6 }],
+    });
+    renderExpense(true);
+    fireEvent.change(await screen.findByLabelText(/description/i), { target: { value: 'Hotel room' } });
+    expect(screen.getByRole('button', { name: 'Multiple people' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByLabelText('Cara paid amount')).toHaveValue(5);
+    expect(screen.getByLabelText('Alice paid amount')).toHaveValue(7);
+    // Switching modes accidentally must not erase the multiple-payer draft.
+    fireEvent.click(screen.getByRole('button', { name: 'One person' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Multiple people' }));
+    expect(screen.getByLabelText('Alice paid amount')).toHaveValue(7);
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(api.updateExpense).toHaveBeenCalledWith(8, expect.objectContaining({
+      description: 'Hotel room', payers: [{ userId: 3, amount: 5 }, { userId: 1, amount: 7 }],
+    })));
+  });
+
+  it('attaches staged receipts after creating the expense and never resubmits expenses if upload fails', async () => {
+    vi.mocked(receiptApi.upload).mockRejectedValueOnce(new Error('Network error'));
+    vi.mocked(api.getExpense).mockResolvedValue({
+      expense: { group_id: 1, description: 'Dinner', amount: 10, paid_by: 2, split_method: 'equal', currency: 'EUR' },
+      splits: [{ user_id: 1, amount: 10 }],
+    });
+    renderExpense();
+    await fillBasics();
+    const file = new File(['receipt'], 'Dinner.pdf', { type: 'application/pdf' });
+    fireEvent.change(screen.getByLabelText(/add receipts/i), { target: { files: [file] } });
+    expect(screen.getByText('Dinner.pdf')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Add Expense' }));
+    expect(await screen.findByText(/expense saved.*receipt/i)).toBeInTheDocument();
+    expect(api.createExpense).toHaveBeenCalledTimes(1);
+    expect(receiptApi.upload).toHaveBeenCalledWith(8, file);
+    expect(await screen.findByRole('heading', { name: 'Edit Expense' })).toBeInTheDocument();
+  });
+
+  it('does not silently discard selected receipts when saving changes', async () => {
+    vi.mocked(api.getExpense).mockResolvedValue({
+      expense: { group_id: 1, description: 'Dinner', amount: 10, paid_by: 2, split_method: 'equal', currency: 'EUR' },
+      splits: [{ user_id: 1, amount: 10 }],
+    });
+    renderExpense(true);
+    const picker = await screen.findByLabelText(/add receipts/i);
+    const file = new File(['receipt'], 'Dinner.pdf', { type: 'application/pdf' });
+    fireEvent.change(picker, { target: { files: [file] } });
+    expect(screen.getByRole('button', { name: 'Save Changes' })).toBeDisabled();
+    expect(screen.getByText(/upload or remove the selected receipts/i)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove Dinner.pdf' }));
+    expect(screen.getByRole('button', { name: 'Save Changes' })).toBeEnabled();
   });
 
   it('shows the actual equal amounts including the extra cent', async () => {
