@@ -96,6 +96,7 @@ export const api = {
   updateExpense: (id: number, data: {
     description: string;
     amount: number;
+    expectedRevision?: number;
     splitMethod?: string;
     paidBy?: number;
     payers?: { userId: number; amount: number }[];
@@ -110,8 +111,8 @@ export const api = {
       body: JSON.stringify(data),
     }),
 
-  deleteExpense: (id: number) =>
-    request<{ message: string }>(`/api/expenses/${id}`, { method: 'DELETE' }),
+  deleteExpense: (id: number, expectedRevision?: number) =>
+    request<{ message: string }>(`/api/expenses/${id}${expectedRevision === undefined ? '' : `?expectedRevision=${expectedRevision}`}`, { method: 'DELETE' }),
 
   // Payments
   getPayments: (groupId: number) =>
@@ -120,10 +121,10 @@ export const api = {
   createPayment: (data: { groupId: number; fromUser?: number; toUser: number; amount: number; note?: string; date?: string; currency?: string; fxRate?: number }) =>
     request<{ payment: any }>('/api/payments', { method: 'POST', body: JSON.stringify(data) }),
 
-  deletePayment: (id: number) =>
-    request<{ message: string }>(`/api/payments/${id}`, { method: 'DELETE' }),
+  deletePayment: (id: number, expectedRevision?: number) =>
+    request<{ message: string }>(`/api/payments/${id}${expectedRevision === undefined ? '' : `?expectedRevision=${expectedRevision}`}`, { method: 'DELETE' }),
 
-  updatePayment: (id: number, data: { amount?: number; note?: string; date?: string; currency?: string; fxRate?: number }) =>
+  updatePayment: (id: number, data: { amount?: number; note?: string; date?: string; currency?: string; fxRate?: number; expectedRevision?: number }) =>
     request<{ payment: any }>(`/api/payments/${id}`, {
       method: 'PUT',
       body: JSON.stringify(data),

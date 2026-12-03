@@ -1,10 +1,13 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { ArrowLeft, CheckCircle2, Receipt, AlertCircle } from 'lucide-react';
 import { api, ApiError } from '@/api/client';
 import { receiptApi } from '@/api/receipts';
 import ReceiptFilePicker from './ReceiptFilePicker';
 import ReceiptAttachments from './ReceiptAttachments';
+import GroupPresence from './GroupPresence';
+import { useGroupRealtime } from '@/hooks/use-realtime';
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { useAuth } from '@/hooks/use-auth';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -28,6 +31,8 @@ interface Category {
   color: string;
   icon: string | null;
 }
+
+type EditConflict = 'updated' | 'deleted';
 
 interface Props {
   groupId: number;
@@ -55,6 +60,15 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState('');
   const [loadAttempt, setLoadAttempt] = useState(0);
+  const [reloading, setReloading] = useState(false);
+  const [reloadError, setReloadError] = useState('');
+  const [loadedRevision, setLoadedRevision] = useState<number | null>(null);
+  const revisionRef = useRef<number | null>(null);
+  const hasLoadedRef = useRef(false);
+  const [conflict, setConflict] = useState<EditConflict | null>(null);
+  const conflictRef = useRef<EditConflict | null>(null);
+  const conflictGeneration = useRef(0);
+  const [confirmReload, setConfirmReload] = useState(false);
   const [description, setDescription] = useState('');
   const [amount, setAmount] = useState('');
   const [paidBy, setPaidBy] = useState<number | ''>('');
@@ -83,9 +97,26 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
   const [rateResult, setRateResult] = useState<{ base: string; currency: string; rate: number | null } | null>(null);
   const [rateAttempt, setRateAttempt] = useState(0);
 
+  const markConflict = (kind: EditConflict) => {
+    conflictGeneration.current++;
+    // A removed transaction cannot become an editable transaction again.
+    const next = conflictRef.current === 'deleted' ? 'deleted' : kind;
+    conflictRef.current = next;
+    setConflict(next);
+    setError('');
+    if (next === 'deleted') setConfirmReload(false);
+  };
+
   useEffect(() => {
     let active = true;
-    setLoading(true);
+    const refreshing = hasLoadedRef.current;
+    const generationAtStart = conflictGeneration.current;
+    if (refreshing) {
+      setReloading(true);
+      setReloadError('');
+    } else {
+      setLoading(true);
+    }
     setLoadError('');
     if (!Number.isInteger(groupId) || groupId <= 0 || (isEdit && (!Number.isInteger(expenseId) || expenseId! <= 0))) {
       setLoading(false);
@@ -96,6 +127,19 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
     Promise.all([api.getGroup(groupId), api.getCategories(groupId), isEdit ? api.getExpense(expenseId!) : Promise.resolve(null)])
       .then(([groupData, catData, expenseData]) => {
         if (!active) return;
+        if (refreshing && conflictGeneration.current !== generationAtStart) {
+          setReloadError('Another change arrived while reloading. Your draft is still here; try again.');
+          return;
+        }
+        const expense = expenseData?.expense;
+        const revision = Number(expense?.revision);
+        // New clients must not write an edit without a verified server revision.
+        // Validate before touching the existing form so a failed reload is safe.
+        if (expenseData && (Number(expense.group_id) !== groupId ||
+          !Number.isInteger(revision) || revision <= 0)) {
+          throw new Error('Expense version could not be verified.');
+        }
+
         const ms: Member[] = groupData.members;
         const base = groupData.group.base_currency || 'SGD';
         setMembers(ms);
@@ -106,7 +150,8 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
 
         if (expenseData) {
           const exp = expenseData.expense;
-          if (Number(exp.group_id) !== groupId) throw new Error('Expense is not in this group.');
+          revisionRef.current = revision;
+          setLoadedRevision(revision);
           setDescription(exp.description);
           setAmount(String(exp.amount));
           const savedPayers: { user_id: number; amount: number }[] = expenseData.payers || exp.payers || [];
@@ -117,7 +162,7 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
           setPayerOrder(savedPayers.map((payer) => payer.user_id));
           setSplitMethod(exp.split_method || 'equal');
           setCategoryId(exp.category_id || '');
-          if (exp.expense_date) setDate(toLocalDatetimeString(new Date(exp.expense_date)));
+          setDate(toLocalDatetimeString(exp.expense_date ? new Date(exp.expense_date) : new Date()));
           const originalCurrency = exp.currency || base;
           const originalRate = Number(exp.fx_rate);
           setCurrency(originalCurrency);
@@ -133,15 +178,65 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
           setPaidBy(ms.find((member) => member.id === user?.id)?.id ?? ms[0]?.id ?? '');
           setCheckedMembers(new Set(ms.map((member) => member.id)));
         }
+        hasLoadedRef.current = true;
+        // Another save may arrive while the reload is in flight. Keep the
+        // warning in that case rather than silently allowing a stale overwrite.
+        if (conflictGeneration.current === generationAtStart) {
+          conflictRef.current = null;
+          setConflict(null);
+        }
+        setError('');
       })
-      .catch(() => {
-        if (active) setLoadError(`We couldn't load ${isEdit ? 'this expense' : 'the group'}. Check your connection and try again.`);
+      .catch((err) => {
+        if (!active) return;
+        if (refreshing) {
+          if (err instanceof ApiError && err.status === 404) markConflict('deleted');
+          else setReloadError('Could not load the latest expense. Your draft is still here; try again.');
+        } else {
+          setLoadError(`We couldn't load ${isEdit ? 'this expense' : 'the group'}. Check your connection and try again.`);
+        }
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (active) {
+          setLoading(false);
+          setReloading(false);
+        }
       });
     return () => { active = false; };
   }, [groupId, expenseId, isEdit, loadAttempt, user?.id]);
+
+  const activity = useMemo(() => isEdit
+    ? { kind: 'editing_expense' as const, transactionId: expenseId }
+    : { kind: 'adding_expense' as const }, [isEdit, expenseId]);
+  const { connectionStatus, onlineMembers } = useGroupRealtime(
+    !loading && !loadError && user ? groupId : undefined,
+    localStorage.getItem('token') || undefined,
+    (event) => {
+      if (!isEdit || submissionPending.current || revisionRef.current === null) return;
+      if (event.type === 'expense_deleted' && event.data.expenseId === expenseId) {
+        markConflict('deleted');
+      } else if (event.type === 'expense_updated' && event.data.expenseId === expenseId) {
+        markConflict('updated');
+      } else if (event.type === 'reconnected' && !conflictRef.current) {
+        // A save may have happened while disconnected. Check only the revision,
+        // never replace unsaved form fields as part of background synchronization.
+        const checkedRevision = revisionRef.current;
+        void api.getExpense(expenseId!).then(({ expense }) => {
+          if (submissionPending.current || revisionRef.current !== checkedRevision) return;
+          if (Number(expense.revision) !== checkedRevision) markConflict('updated');
+        }).catch((err) => {
+          if (!submissionPending.current && revisionRef.current === checkedRevision && err instanceof ApiError && err.status === 404) {
+            markConflict('deleted');
+          }
+        });
+      }
+    },
+    activity,
+  );
+  const otherEditors = isEdit ? onlineMembers.filter((member) =>
+    member.userId !== user?.id && member.activities.some((item) =>
+      item.kind === 'editing_expense' && item.transactionId === expenseId
+    )) : [];
 
   // Preserve the historical rate when editing in the original currency. On
   // currency changes, never display or submit a stale rate for another pair.
@@ -202,7 +297,7 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
     ? [{ userId: Number(paidBy), amount: totalCents / 100 }]
     : positiveContributions.map((contribution) => ({ userId: contribution.userId, amount: contribution.cents! / 100 }));
   const payerIds = new Set(payers.map((payer) => payer.userId));
-  const canSubmit = description.trim() !== '' && validAmount && validPayer && validDate && validSplit && fxRate !== null && !attachmentBusy && !attachmentPending;
+  const canSubmit = description.trim() !== '' && validAmount && validPayer && validDate && validSplit && fxRate !== null && !attachmentBusy && !attachmentPending && !conflict && !reloading && (!isEdit || loadedRevision !== null);
   const shares = splitMethod === 'equal' ? equalShares(totalCents, selected.length)
     : splitMethod === 'custom' ? customCents.map((c) => c || 0)
     : validPercentValues && percentTotal === 10_000
@@ -221,7 +316,7 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
 
   const handleSubmit = async (event: React.FormEvent) => {
     event.preventDefault();
-    if (!canSubmit || submissionPending.current) return;
+    if (!canSubmit || submissionPending.current || conflictRef.current) return;
     setError('');
     submissionPending.current = true;
     setSubmitting(true);
@@ -244,7 +339,7 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
         })),
       };
       if (isEdit) {
-        await api.updateExpense(expenseId!, payload);
+        await api.updateExpense(expenseId!, { ...payload, expectedRevision: loadedRevision! });
       } else {
         // Create the ledger entry exactly once. Receipt failures must never
         // leave a form that can create a second copy on retry.
@@ -267,7 +362,11 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
       }
       navigate(groupUrl);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : `Failed to ${isEdit ? 'update' : 'create'} expense. Please try again.`);
+      if (isEdit && err instanceof ApiError && (err.status === 409 || err.status === 404)) {
+        markConflict(err.status === 404 ? 'deleted' : 'updated');
+      } else {
+        setError(err instanceof ApiError ? err.message : `Failed to ${isEdit ? 'update' : 'create'} expense. Please try again.`);
+      }
     } finally {
       submissionPending.current = false;
       setSubmitting(false);
@@ -322,12 +421,38 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
                   <CardDescription className="break-words">{groupName} · {baseCurrency} base currency</CardDescription>
                 </div>
               </div>
+              <GroupPresence connectionStatus={connectionStatus} onlineMembers={onlineMembers} currentUserId={user?.id} />
+              {connectionStatus === 'connected' && otherEditors.length > 0 && (
+                <p role="status" className="flex gap-2 items-start text-sm text-amber-800 border border-amber-200 rounded-md bg-amber-50 p-2.5">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+                  <span>{otherEditors.map((member) => member.name).join(', ')} {otherEditors.length === 1 ? 'is' : 'are'} also editing this expense.</span>
+                </p>
+              )}
             </CardHeader>
             <CardContent className="p-4 sm:p-6">
               <form onSubmit={handleSubmit} className="space-y-5">
                 {receiptNotice && <p role="status" className="p-3 rounded-md bg-amber-50 border border-amber-200 text-sm text-amber-900 break-words">{receiptNotice}</p>}
                 {error && <div role="alert" className="p-3 text-sm text-red-700 bg-red-50 rounded-md border border-red-200">{error}</div>}
-                <fieldset disabled={submitting} className="min-w-0 space-y-5">
+                {conflict && (
+                  <div role="alert" className="space-y-2 p-3 text-sm text-amber-900 bg-amber-50 rounded-md border border-amber-200">
+                    <p className="font-semibold flex items-start gap-2">
+                      <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" aria-hidden="true" />
+                      {conflict === 'deleted' ? 'This expense was removed.' : 'This expense changed since you opened it.'}
+                    </p>
+                    <p>Your draft has not been lost. {conflict === 'deleted'
+                      ? 'This expense can no longer be saved; return to the group when ready.'
+                      : 'Reload the latest version before trying again, or keep your draft here to review it.'}</p>
+                    {reloadError && <p className="text-red-700">{reloadError}</p>}
+                    <div className="flex flex-wrap items-center gap-2">
+                      {conflict !== 'deleted' && <Button type="button" variant="outline" size="sm"
+                        disabled={reloading || attachmentBusy} onClick={() => setConfirmReload(true)}>
+                        {reloading ? 'Reloading…' : 'Reload latest'}
+                      </Button>}
+                      <Button type="button" variant="ghost" size="sm" disabled={reloading || attachmentBusy} onClick={() => navigate(groupUrl)}>Back to group</Button>
+                    </div>
+                  </div>
+                )}
+                <fieldset disabled={submitting || reloading} className="min-w-0 space-y-5">
                   <div className="space-y-2">
                     <Label htmlFor="expense-description">Description *</Label>
                     <Input id="expense-description" placeholder="e.g. Dinner at beach club" value={description} onChange={(e) => setDescription(e.target.value)} required
@@ -518,7 +643,7 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
                     </section>
                   </section>
                   {isEdit ? (
-                    <ReceiptAttachments expenseId={expenseId!} disabled={submitting} onBusyChange={setAttachmentBusy} onPendingChange={setAttachmentPending} />
+                    <ReceiptAttachments key={loadAttempt} expenseId={expenseId!} disabled={submitting || reloading || conflict !== null} onBusyChange={setAttachmentBusy} onPendingChange={setAttachmentPending} />
                   ) : (
                     <section aria-label="Receipt attachments" className="border-t pt-5 space-y-2">
                       <ReceiptFilePicker files={stagedReceipts} onChange={setStagedReceipts} disabled={submitting} />
@@ -536,6 +661,19 @@ export default function ExpenseForm({ groupId, expenseId }: Props) {
           </Card>
         )}
       </main>
+      <Dialog open={confirmReload} onClose={() => setConfirmReload(false)}>
+        <DialogContent>
+          <DialogHeader><DialogTitle>Discard this draft?</DialogTitle></DialogHeader>
+          <p className="text-sm text-slate-600">Reloading replaces your current expense inputs and any unsaved receipt selections with the latest version. Receipts already uploaded will remain saved.</p>
+          <div className="flex justify-end gap-2 mt-5 flex-wrap">
+            <Button type="button" variant="outline" onClick={() => setConfirmReload(false)}>Keep draft</Button>
+            <Button type="button" variant="destructive" onClick={() => {
+              setConfirmReload(false);
+              setLoadAttempt((previous) => previous + 1);
+            }}>Discard and reload</Button>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

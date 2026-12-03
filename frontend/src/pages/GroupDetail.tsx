@@ -2,7 +2,7 @@ import { Link, useNavigate, useParams } from 'react-router-dom';
 import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
 import { api, ApiError } from '@/api/client';
 import { useAuth } from '@/hooks/use-auth';
-import { useGroupRealtime } from '@/hooks/use-realtime';
+import { useGroupRealtime, type GroupActivity, type PresenceMember } from '@/hooks/use-realtime';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
@@ -22,9 +22,11 @@ import { Textarea } from '@/components/ui/textarea';
 import { buildSettlementSummary, downloadGroupCsv } from '@/lib/group-export';
 import GroupFeatures from '@/components/GroupFeatures';
 import ReminderControls from '@/components/ReminderControls';
+import GroupPresence from '@/components/GroupPresence';
 
 interface Transaction {
   id: number;
+  revision: number;
   type?: string;
   description: string;
   amount: number;
@@ -95,6 +97,47 @@ const transactionKey = (transaction: Transaction) =>
 const getErrorMessage = (error: unknown, fallback: string) =>
   error instanceof ApiError && error.status < 500 ? error.message : fallback;
 
+function namesWithVerb(members: PresenceMember[]): string {
+  if (members.length === 1) return `${members[0].name} is`;
+  if (members.length === 2) return `${members[0].name} and ${members[1].name} are`;
+  return `${members[0].name}, ${members[1].name} and ${members.length - 2} other${members.length > 3 ? 's' : ''} are`;
+}
+
+function getTransactionCollaborators(transaction: Transaction, onlineMembers: PresenceMember[], currentUserId?: number) {
+  const payment = transaction.type === 'payment';
+  const otherMembers = onlineMembers.filter(member => member.userId !== currentUserId);
+  const matching = (kind: GroupActivity['kind']) => otherMembers.filter(member =>
+    member.activities.some(activity => activity.kind === kind && activity.transactionId === transaction.id));
+  return {
+    editing: matching(payment ? 'editing_payment' : 'editing_expense'),
+    deleting: matching(payment ? 'deleting_payment' : 'deleting_expense'),
+  };
+}
+
+function TransactionPresence({ transaction, onlineMembers, currentUserId }: {
+  transaction: Transaction; onlineMembers: PresenceMember[]; currentUserId?: number;
+}) {
+  const { editing, deleting } = getTransactionCollaborators(transaction, onlineMembers, currentUserId);
+  const label = transaction.type === 'payment' ? 'settlement' : 'expense';
+  if (editing.length === 0 && deleting.length === 0) return null;
+  return (
+    <div className="mt-2.5 space-y-1.5 text-xs">
+      {editing.length > 0 && (
+        <div className="flex items-start gap-1.5 rounded-md bg-blue-50 border border-blue-100 px-2 py-1.5 text-blue-800">
+          <Pencil size={14} aria-hidden="true" className="shrink-0 mt-0.5" />
+          <span className="min-w-0 break-words">{namesWithVerb(editing)} editing this {label}</span>
+        </div>
+      )}
+      {deleting.length > 0 && (
+        <div className="flex items-start gap-1.5 rounded-md bg-amber-50 border border-amber-100 px-2 py-1.5 text-amber-900">
+          <Trash2 size={14} aria-hidden="true" className="shrink-0 mt-0.5" />
+          <span className="min-w-0 break-words">{namesWithVerb(deleting)} deleting this {label}</span>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function BalanceLabel({ balance, currency }: { balance: number; currency: string }) {
   return (
     <span className={`font-semibold text-sm text-right ${
@@ -124,6 +167,9 @@ export default function GroupDetail() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [showAddMember, setShowAddMember] = useState(false);
   const [deletingKeys, setDeletingKeys] = useState<Set<string>>(new Set());
+  // Keep the revision the user reviewed. Never switch the pending delete to
+  // a newer revision just because a live update refreshed the row.
+  const [deleteTarget, setDeleteTarget] = useState<Transaction | null>(null);
   const [savingSettings, setSavingSettings] = useState(false);
   const [deletingGroup, setDeletingGroup] = useState(false);
   const [search, setSearch] = useState('');
@@ -182,8 +228,14 @@ export default function GroupDetail() {
     await activityRequest;
   }, [groupId]);
 
+  const latestDeleteTarget = deleteTarget ? transactions.find(transaction => transactionKey(transaction) === transactionKey(deleteTarget)) : undefined;
+  const deleteTargetStale = Boolean(deleteTarget && (!latestDeleteTarget || latestDeleteTarget.revision !== deleteTarget.revision));
+  const isDeletingTarget = Boolean(deleteTarget && deletingKeys.has(transactionKey(deleteTarget)));
+  const liveActivity = useMemo<GroupActivity>(() => group?.id === groupId && deleteTarget && (!deleteTargetStale || isDeletingTarget)
+    ? { kind: deleteTarget.type === 'payment' ? 'deleting_payment' : 'deleting_expense', transactionId: deleteTarget.id }
+    : { kind: 'viewing' }, [group?.id, groupId, deleteTarget, deleteTargetStale, isDeletingTarget]);
   const token = typeof window !== 'undefined' ? localStorage.getItem('token') : undefined;
-  useGroupRealtime(groupId, token || undefined, loadData);
+  const { connectionStatus, onlineMembers } = useGroupRealtime(groupId, token || undefined, loadData, liveActivity);
 
   useEffect(() => {
     setLoading(true);
@@ -195,6 +247,7 @@ export default function GroupDetail() {
     setSort('newest');
     setVisibleCount(PAGE_SIZE);
     setActionError(null);
+    setDeleteTarget(null);
     void loadData();
     return () => { ++loadVersion.current; };
   }, [loadData]);
@@ -237,20 +290,44 @@ export default function GroupDetail() {
     setVisibleCount(PAGE_SIZE);
   };
 
-  const handleDeleteTransaction = async (transaction: Transaction) => {
+  const openDeleteTransaction = (transaction: Transaction) => {
+    setActionError(null);
+    if (!Number.isSafeInteger(transaction.revision) || transaction.revision <= 0) {
+      setActionError('Refresh the group before deleting this record. Its latest revision is not available.');
+      void loadData();
+      return;
+    }
+    setDeleteTarget(transaction);
+  };
+
+  const closeDeleteTransaction = () => {
+    if (!isDeletingTarget) setDeleteTarget(null);
+  };
+
+  const confirmDeleteTransaction = async () => {
+    const transaction = deleteTarget;
+    if (!transaction || deleteTargetStale || isDeletingTarget) return;
     const isPayment = transaction.type === 'payment';
     const key = transactionKey(transaction);
     const label = isPayment ? 'settlement' : 'expense';
-    if (!window.confirm(`Delete this ${label}? This cannot be undone.`)) return;
     setActionError(null);
     setDeletingKeys((previous) => new Set(previous).add(key));
     try {
-      if (isPayment) await api.deletePayment(transaction.id);
-      else await api.deleteExpense(transaction.id);
+      if (isPayment) await api.deletePayment(transaction.id, transaction.revision);
+      else await api.deleteExpense(transaction.id, transaction.revision);
       await loadData();
     } catch (error) {
-      setActionError(getErrorMessage(error, `Could not delete this ${label}. Please try again.`));
+      if (error instanceof ApiError && error.status === 409) {
+        setActionError(`This ${label} changed before it could be deleted. Review the latest group history before trying again.`);
+        await loadData();
+      } else if (error instanceof ApiError && error.status === 404) {
+        setActionError(`This ${label} is no longer available. Review the latest group history.`);
+        await loadData();
+      } else {
+        setActionError(getErrorMessage(error, `Could not delete this ${label}. Please try again.`));
+      }
     } finally {
+      setDeleteTarget(null);
       setDeletingKeys((previous) => {
         const next = new Set(previous);
         next.delete(key);
@@ -357,6 +434,10 @@ export default function GroupDetail() {
             </Button>
           </div>
         </header>
+
+        <div className="mb-4">
+          <GroupPresence connectionStatus={connectionStatus} onlineMembers={onlineMembers} currentUserId={userId} />
+        </div>
 
         <div className="mb-5 flex flex-wrap gap-2" role="group" aria-label="Group tools">
           <Button variant="outline" className="gap-1.5" onClick={() => navigate(`/groups/${groupId}/recurring`)}>
@@ -536,6 +617,8 @@ export default function GroupDetail() {
                               </div>
                             </div>
 
+                            <TransactionPresence transaction={transaction} onlineMembers={onlineMembers} currentUserId={userId} />
+
                             <div className="flex flex-wrap items-end justify-between gap-2 mt-2">
                               <div className="flex flex-1 min-w-0 flex-wrap gap-1">
                                 {!payment && transaction.splits.map((split) => (
@@ -560,7 +643,7 @@ export default function GroupDetail() {
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => handleDeleteTransaction(transaction)}
+                                  onClick={() => openDeleteTransaction(transaction)}
                                   disabled={deleting}
                                   className="h-10 w-10 flex items-center justify-center text-slate-600 hover:text-red-700 hover:bg-red-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-md disabled:opacity-50"
                                   title={payment ? 'Delete settlement' : 'Delete expense'}
@@ -745,6 +828,32 @@ export default function GroupDetail() {
           onAdded={loadData}
         />
       )}
+      {deleteTarget && <Dialog open onClose={closeDeleteTransaction}>
+        <DialogContent aria-busy={isDeletingTarget}>
+          <DialogHeader>
+            <DialogTitle>Delete {deleteTarget.type === 'payment' ? 'settlement' : 'expense'}?</DialogTitle>
+          </DialogHeader>
+          <div className="rounded-lg border bg-slate-50 p-3 mb-3">
+            <p className="font-semibold text-sm break-words">{deleteTarget.description}</p>
+            <p className="font-semibold mt-1">{formatCurrencyByCode(deleteTarget.amount, deleteTarget.currency || baseCurrency)}</p>
+            <p className="text-xs text-slate-500 mt-1">{formatDate(deleteTarget.expense_date || deleteTarget.created_at)}</p>
+          </div>
+          <p className="text-sm text-slate-600">This permanently removes the record and updates group balances. This cannot be undone.</p>
+          {!isDeletingTarget && deleteTargetStale ? (
+            <p role="alert" className="mt-3 rounded-md bg-amber-50 border border-amber-200 p-3 text-sm text-amber-900">
+              This record changed while you were reviewing it or was already removed. Cancel and review the latest group history before deleting.
+            </p>
+          ) : (
+            <TransactionPresence transaction={deleteTarget} onlineMembers={onlineMembers} currentUserId={userId} />
+          )}
+          <div className="flex flex-wrap gap-2 mt-5 justify-end">
+            <Button variant="outline" disabled={isDeletingTarget} onClick={closeDeleteTransaction}>Cancel</Button>
+            <Button variant="destructive" disabled={isDeletingTarget || deleteTargetStale} onClick={() => { void confirmDeleteTransaction(); }}>
+              {isDeletingTarget ? 'Deleting...' : `Delete ${deleteTarget.type === 'payment' ? 'settlement' : 'expense'}`}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>}
       {receiptExpense && <Dialog open onClose={() => setReceiptExpense(null)}>
         <DialogContent>
           <DialogHeader><DialogTitle>{receiptExpense.description}</DialogTitle></DialogHeader>
