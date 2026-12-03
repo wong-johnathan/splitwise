@@ -326,7 +326,7 @@ export default function GroupDetail() {
   return (
     <div className="min-h-screen bg-slate-50">
       <Navbar />
-      <main className="max-w-5xl mx-auto px-3 sm:px-6 py-4 sm:py-6">
+      <main className="max-w-5xl mx-auto px-3 sm:px-6 pt-4 pb-[calc(6rem+env(safe-area-inset-bottom,0px))] sm:py-6">
         <Link to="/dashboard" className="inline-flex text-sm items-center gap-1.5 text-slate-600 hover:text-slate-900 mb-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded">
           <ArrowLeft size={16} aria-hidden="true" /> All groups
         </Link>
@@ -346,8 +346,15 @@ export default function GroupDetail() {
             {group.description && <p className="mt-1 text-sm text-slate-600 break-words">{group.description}</p>}
           </div>
           <div className="grid grid-cols-2 sm:flex shrink-0 gap-2">
-            <Button className="col-span-2 h-11 gap-1.5" onClick={() => navigate(`/groups/${groupId}/expenses/new`)}>
+            <Button data-testid="desktop-add-expense" className="hidden sm:inline-flex col-span-2 h-11 gap-1.5" onClick={() => navigate(`/groups/${groupId}/expenses/new`)}>
               <Plus size={18} aria-hidden="true" /> Add Expense
+            </Button>
+            <Button
+              data-testid="mobile-add-expense"
+              className="fixed bottom-[calc(1rem+env(safe-area-inset-bottom,0px))] right-[calc(1rem+env(safe-area-inset-right,0px))] z-20 h-14 gap-2 rounded-full px-5 text-base font-semibold shadow-lg sm:hidden"
+              onClick={() => navigate(`/groups/${groupId}/expenses/new`)}
+            >
+              <Plus size={22} aria-hidden="true" /> Add Expense
             </Button>
             <Button className="h-11 gap-1.5" variant="outline" onClick={() => navigate(`/groups/${groupId}/settle-up`)}>
               <ArrowLeftRight size={16} aria-hidden="true" /> Settle Up
@@ -378,7 +385,7 @@ export default function GroupDetail() {
           </div>
         )}
         {actionError && (
-          <div role="alert" className="fixed bottom-4 left-4 right-4 z-30 max-w-lg mx-auto flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 p-3 shadow-lg text-sm text-red-800">
+          <div role="alert" className="fixed bottom-[calc(5rem+env(safe-area-inset-bottom,0px))] sm:bottom-4 left-4 right-4 z-30 max-w-lg mx-auto flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 p-3 shadow-lg text-sm text-red-800">
             <span>{actionError}</span>
             <Button variant="outline" size="sm" onClick={() => setActionError(null)}>Dismiss</Button>
           </div>
@@ -426,7 +433,7 @@ export default function GroupDetail() {
                 <EmptyState
                   title="No transactions yet"
                   description="Add your first expense to start tracking!"
-                  action={<Button onClick={() => navigate(`/groups/${groupId}/expenses/new`)}>Add Expense</Button>}
+                  action={<Button className="hidden sm:inline-flex" onClick={() => navigate(`/groups/${groupId}/expenses/new`)}>Add Expense</Button>}
                 />
               ) : (
                 <>
