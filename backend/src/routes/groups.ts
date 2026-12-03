@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { query } from '../db/pool';
 import { requireAuth, AuthRequest } from '../middleware/auth';
 import { simplifyDebts } from '../services/balance';
+import { getGroupBalances } from '../services/group-balances';
 import { seedDefaultCategories } from './categories';
 
 const router = Router();
@@ -65,24 +66,12 @@ router.get('/', async (req: AuthRequest, res) => {
       [req.userId]
     );
 
-    // Compute user's balance per group
-    const groupsWithBalance = await Promise.all(
-      result.rows.map(async (group) => {
-        const balanceResult = await query(
-          `SELECT
-            COALESCE((SELECT SUM(amount) FROM expenses WHERE paid_by = $1 AND group_id = $2), 0) -
-            COALESCE((SELECT SUM(es.amount) FROM expense_splits es JOIN expenses e ON e.id = es.expense_id WHERE es.user_id = $1 AND e.group_id = $2), 0) +
-            COALESCE((SELECT SUM(amount) FROM payments WHERE from_user = $1 AND group_id = $2), 0) -
-            COALESCE((SELECT SUM(amount) FROM payments WHERE to_user = $1 AND group_id = $2), 0)
-          AS balance`,
-          [req.userId, group.id]
-        );
-        return {
-          ...group,
-          balance: parseFloat(balanceResult.rows[0]?.balance || '0'),
-        };
-      })
-    );
+    // The dashboard uses the same base-currency ledger as group detail.
+    const groupBalances = await getGroupBalances(result.rows.map(group => group.id), req.userId);
+    const groupsWithBalance = result.rows.map(group => ({
+      ...group,
+      balance: groupBalances.get(group.id)?.balances[0]?.balance ?? 0,
+    }));
 
     res.json({ groups: groupsWithBalance });
   } catch (err) {
@@ -118,86 +107,9 @@ router.get('/:id', async (req: AuthRequest, res) => {
       [groupId]
     );
 
-    // Compute per-user balances (expenses - splits + payments sent - payments received)
-    const balanceResult = await query(
-      `SELECT
-        u.id,
-        u.name,
-        COALESCE(paid.total_paid, 0) - COALESCE(owed.total_owed, 0)
-        + COALESCE(sent.total_sent, 0) - COALESCE(received.total_received, 0) AS net_balance
-      FROM group_members gm
-      JOIN users u ON u.id = gm.user_id
-      LEFT JOIN (
-        SELECT paid_by AS user_id, SUM(amount) AS total_paid
-        FROM expenses WHERE group_id = $1 GROUP BY paid_by
-      ) paid ON paid.user_id = u.id
-      LEFT JOIN (
-        SELECT es.user_id, SUM(es.amount) AS total_owed
-        FROM expense_splits es
-        JOIN expenses e ON e.id = es.expense_id
-        WHERE e.group_id = $1
-        GROUP BY es.user_id
-      ) owed ON owed.user_id = u.id
-      LEFT JOIN (
-        SELECT from_user AS user_id, SUM(amount) AS total_sent
-        FROM payments WHERE group_id = $1 GROUP BY from_user
-      ) sent ON sent.user_id = u.id
-      LEFT JOIN (
-        SELECT to_user AS user_id, SUM(amount) AS total_received
-        FROM payments WHERE group_id = $1 GROUP BY to_user
-      ) received ON received.user_id = u.id
-      WHERE gm.group_id = $1`,
-      [groupId]
-    );
-
-    const balances = balanceResult.rows.map((b) => ({
-      userId: b.id,
-      name: b.name,
-      balance: parseFloat(b.net_balance || '0'),
-    }));
-
-    // Per-currency balances (only for multi-currency groups)
-    let perCurrencyBalances: any[] = [];
-    if (isMultiCurrency) {
-      const perCurrencyResult = await query(
-        `SELECT
-          u.id AS user_id,
-          u.name,
-          COALESCE(paid.currency, owed.currency, sent.currency, received.currency, $2) AS currency,
-          COALESCE(paid.total_paid, 0) - COALESCE(owed.total_owed, 0)
-          + COALESCE(sent.total_sent, 0) - COALESCE(received.total_received, 0) AS net_balance
-        FROM group_members gm
-        JOIN users u ON u.id = gm.user_id
-        LEFT JOIN (
-          SELECT paid_by AS user_id, currency, SUM(amount) AS total_paid
-          FROM expenses WHERE group_id = $1 GROUP BY paid_by, currency
-        ) paid ON paid.user_id = u.id
-        LEFT JOIN (
-          SELECT es.user_id, e.currency, SUM(es.amount) AS total_owed
-          FROM expense_splits es
-          JOIN expenses e ON e.id = es.expense_id
-          WHERE e.group_id = $1
-          GROUP BY es.user_id, e.currency
-        ) owed ON owed.user_id = u.id AND owed.currency = paid.currency
-        LEFT JOIN (
-          SELECT from_user AS user_id, currency, SUM(amount) AS total_sent
-          FROM payments WHERE group_id = $1 GROUP BY from_user, currency
-        ) sent ON sent.user_id = u.id AND sent.currency = COALESCE(paid.currency, owed.currency, $2)
-        LEFT JOIN (
-          SELECT to_user AS user_id, currency, SUM(amount) AS total_received
-          FROM payments WHERE group_id = $1 GROUP BY to_user, currency
-        ) received ON received.user_id = u.id AND received.currency = COALESCE(paid.currency, owed.currency, sent.currency, $2)
-        WHERE gm.group_id = $1
-        ORDER BY u.name, currency`,
-        [groupId, group.base_currency]
-      );
-      perCurrencyBalances = perCurrencyResult.rows.map((b: any) => ({
-        userId: b.user_id,
-        name: b.name,
-        currency: b.currency,
-        balance: parseFloat(b.net_balance || '0'),
-      }));
-    }
+    const groupBalances = (await getGroupBalances([groupId])).get(groupId);
+    const balances = groupBalances?.balances ?? [];
+    const perCurrencyBalances = isMultiCurrency ? groupBalances?.perCurrencyBalances ?? [] : [];
 
     // Calculate simplified debts
     const debts = simplifyDebts(
@@ -299,6 +211,16 @@ router.put('/:id', async (req: AuthRequest, res) => {
     let idx = 1;
 
     if (baseCurrency !== undefined) {
+      const existing = await query(
+        `SELECT g.base_currency,
+                EXISTS(SELECT 1 FROM expenses WHERE group_id = g.id) OR
+                EXISTS(SELECT 1 FROM payments WHERE group_id = g.id) AS has_transactions
+         FROM groups g WHERE g.id = $1`,
+        [groupId]
+      );
+      if (existing.rows[0]?.has_transactions && baseCurrency !== existing.rows[0].base_currency) {
+        return res.status(400).json({ error: 'Base currency cannot change after transactions have been recorded.' });
+      }
       updates.push(`base_currency = $${idx++}`);
       values.push(baseCurrency);
     }

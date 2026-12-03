@@ -20,8 +20,14 @@ export function getCurrencySymbol(code: string): string {
 
 export function formatCurrencyByCode(amount: number, code: string): string {
   const symbol = getCurrencySymbol(code);
-  if (['IDR', 'VND', 'KRW', 'JPY'].includes(code)) {
-    return `${symbol}${Math.round(amount).toLocaleString()}`;
-  }
-  return `${symbol}${amount.toFixed(2)}`;
+  if (!Number.isFinite(amount)) return '—';
+  // The ledger stores two decimal places, even for currencies usually used as
+  // whole units. Never hide a non-zero fractional balance from the user.
+  const cents = Math.round(Math.abs(amount) * 100);
+  const wholeOnly = ['IDR', 'VND', 'KRW', 'JPY'].includes(code) && cents % 100 === 0;
+  const formatted = (cents / 100).toLocaleString('en-US', {
+    minimumFractionDigits: wholeOnly ? 0 : 2,
+    maximumFractionDigits: wholeOnly ? 0 : 2,
+  });
+  return `${amount < 0 && cents !== 0 ? '-' : ''}${symbol}${symbol === code ? ' ' : ''}${formatted}`;
 }

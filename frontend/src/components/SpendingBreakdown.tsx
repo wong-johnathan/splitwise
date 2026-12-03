@@ -1,10 +1,10 @@
 import { useState, useMemo } from 'react';
 import {
-  PieChart, Pie, Cell, Tooltip, Legend, ResponsiveContainer,
+  PieChart, Pie, Cell, Tooltip, ResponsiveContainer,
   BarChart, Bar, XAxis, YAxis, CartesianGrid,
 } from 'recharts';
 import { EmptyState } from '@/components/ui/empty-state';
-import { formatCurrency } from '@/lib/utils';
+import { formatCurrencyByCode } from '@/lib/currencies';
 
 interface Expense {
   id: number;
@@ -16,222 +16,161 @@ interface Expense {
   category_name?: string | null;
   category_color?: string | null;
   category_icon?: string | null;
-}
-
-interface Member {
-  id: number;
-  name: string;
-  email: string;
+  currency?: string;
+  amount_in_base?: number | string | null;
 }
 
 interface Props {
   expenses: Expense[];
-  members: Member[];
+  baseCurrency: string;
 }
 
-const PIE_COLORS = [
-  '#EF4444', '#3B82F6', '#8B5CF6', '#EC4899',
-  '#F59E0B', '#10B981', '#14B8A6', '#6B7280',
-  '#F97316', '#06B6D4', '#84CC16', '#A855F7',
-];
-
-const BAR_COLORS = [
-  '#3B82F6', '#EF4444', '#10B981', '#F59E0B',
-  '#8B5CF6', '#EC4899', '#06B6D4', '#F97316',
+const CHART_COLORS = [
+  '#0D9488', '#2563EB', '#8B5CF6', '#EC4899',
+  '#D97706', '#059669', '#0891B2', '#64748B',
+  '#EA580C', '#4F46E5', '#65A30D', '#9333EA',
 ];
 
 type ViewMode = 'category' | 'person';
+interface ChartItem { name: string; value: number; color: string }
 
-export default function SpendingBreakdown({ expenses, members }: Props) {
+export default function SpendingBreakdown({ expenses, baseCurrency }: Props) {
   const [view, setView] = useState<ViewMode>('category');
 
-  // Filter to only real expenses (not settlements)
-  const realExpenses = useMemo(
-    () => expenses.filter((e) => e.type !== 'payment'),
-    [expenses]
-  );
+  // Settlements only move existing debt around. Never add unlike currencies together:
+  // use the stored historical base conversion where one is needed.
+  const { realExpenses, missingConversions } = useMemo(() => {
+    const included: (Expense & { convertedAmount: number })[] = [];
+    let missing = 0;
+    for (const expense of expenses) {
+      if (expense.type === 'payment') continue;
+      const baseAmount = expense.currency && expense.currency !== baseCurrency
+        ? expense.amount_in_base == null ? NaN : Number(expense.amount_in_base)
+        : expense.amount;
+      if (!Number.isFinite(baseAmount)) {
+        missing++;
+      } else {
+        included.push({ ...expense, convertedAmount: baseAmount });
+      }
+    }
+    return { realExpenses: included, missingConversions: missing };
+  }, [expenses, baseCurrency]);
 
-  // Spending by category
   const categoryData = useMemo(() => {
-    const map = new Map<string, { name: string; value: number; color: string }>();
-    for (const e of realExpenses) {
-      const key = e.category_name || 'Uncategorized';
-      const existing = map.get(key);
-      const color = e.category_color || '#6B7280';
+    const map = new Map<string, ChartItem>();
+    for (const expense of realExpenses) {
+      const name = expense.category_name || 'Uncategorized';
+      const existing = map.get(name);
       if (existing) {
-        existing.value += e.amount;
+        existing.value += expense.convertedAmount;
       } else {
-        map.set(key, { name: key, value: e.amount, color });
+        map.set(name, {
+          name,
+          value: expense.convertedAmount,
+          color: expense.category_color || CHART_COLORS[map.size % CHART_COLORS.length],
+        });
       }
     }
-    const arr = Array.from(map.values()).sort((a, b) => b.value - a.value);
-    // Assign distinct colors from palette for any that lack them
-    arr.forEach((item, i) => {
-      if (item.color === '#6B7280' || !item.color) {
-        item.color = PIE_COLORS[i % PIE_COLORS.length];
-      }
-    });
-    return arr;
+    return [...map.values()].sort((a, b) => b.value - a.value);
   }, [realExpenses]);
 
-  // Spending by person (who paid)
   const personData = useMemo(() => {
-    const map = new Map<number, { name: string; value: number }>();
-    for (const e of realExpenses) {
-      const existing = map.get(e.paid_by);
+    const map = new Map<number, ChartItem>();
+    for (const expense of realExpenses) {
+      const existing = map.get(expense.paid_by);
       if (existing) {
-        existing.value += e.amount;
+        existing.value += expense.convertedAmount;
       } else {
-        map.set(e.paid_by, { name: e.paid_by_name, value: e.amount });
+        map.set(expense.paid_by, {
+          name: expense.paid_by_name,
+          value: expense.convertedAmount,
+          color: CHART_COLORS[map.size % CHART_COLORS.length],
+        });
       }
     }
-    return Array.from(map.values())
-      .sort((a, b) => b.value - a.value)
-      .map((item, i) => ({ ...item, fill: BAR_COLORS[i % BAR_COLORS.length] }));
+    return [...map.values()].sort((a, b) => b.value - a.value);
   }, [realExpenses]);
 
-  if (realExpenses.length === 0) {
-    return null;
-  }
-
-  const totalAmount = realExpenses.reduce((sum, e) => sum + e.amount, 0);
-
-  const CustomPieTooltip = ({ active, payload }: any) => {
-    if (active && payload && payload.length) {
-      const data = payload[0].payload;
-      return (
-        <div className="bg-white border rounded-lg shadow-lg p-3 text-sm">
-          <p className="font-medium">{data.name}</p>
-          <p className="text-gray-600">{formatCurrency(data.value)}</p>
-          <p className="text-gray-400">
-            {((data.value / totalAmount) * 100).toFixed(1)}% of total
-          </p>
-        </div>
-      );
-    }
-    return null;
-  };
-
-  const renderPieLegend = (props: any) => {
-    const { payload } = props;
-    if (!payload) return null;
-    return (
-      <div className="space-y-1.5 text-sm">
-        {payload.map((entry: any, index: number) => {
-          const data = categoryData[index];
-          if (!data) return null;
-          return (
-            <div key={`legend-${index}`} className="flex items-center gap-2">
-              <span
-                className="inline-block w-3 h-3 rounded-full shrink-0"
-                style={{ backgroundColor: entry.color }}
-              />
-              <span className="text-gray-700 truncate max-w-[140px]">{data.name}</span>
-              <span className="font-medium ml-auto whitespace-nowrap">
-                {formatCurrency(data.value)}
-              </span>
-              <span className="text-gray-400 text-xs w-10 text-right">
-                {((data.value / totalAmount) * 100).toFixed(1)}%
-              </span>
-            </div>
-          );
-        })}
-      </div>
-    );
-  };
-
-  const CustomBarTooltip = ({ active, payload, label }: any) => {
-    if (active && payload && payload.length) {
-      return (
-        <div className="bg-white border rounded-lg shadow-lg p-3 text-sm">
-          <p className="font-medium">{payload[0].payload.name}</p>
-          <p className="text-gray-600">Paid total: {formatCurrency(payload[0].value)}</p>
-        </div>
-      );
-    }
-    return null;
-  };
+  const totalAmount = realExpenses.reduce((sum, expense) => sum + expense.convertedAmount, 0);
+  const data = view === 'category' ? categoryData : personData;
+  const currency = (amount: number) => formatCurrencyByCode(amount, baseCurrency);
 
   return (
     <div>
-      {/* Toggle */}
-      <div className="flex items-center justify-end mb-4">
-        <div className="flex rounded-lg border border-gray-200 overflow-hidden text-sm">
-          <button
-            onClick={() => setView('category')}
-            className={`px-3 py-1.5 font-medium transition-colors ${
-              view === 'category'
-                ? 'bg-blue-600 text-white'
-                : 'bg-white text-gray-600 hover:bg-gray-50'
-            }`}
-          >
-            By Category
-          </button>
-          <button
-            onClick={() => setView('person')}
-            className={`px-3 py-1.5 font-medium transition-colors ${
-              view === 'person'
-                ? 'bg-blue-600 text-white'
-                : 'bg-white text-gray-600 hover:bg-gray-50'
-            }`}
-          >
-            By Person
-          </button>
+      <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
+        <div>
+          <p className="text-xs font-medium text-slate-500">Total spent in {baseCurrency}</p>
+          <p className="text-xl font-bold">{currency(totalAmount)}</p>
+          <p className="text-xs text-slate-500">Excludes settlements</p>
+        </div>
+        <div role="group" aria-label="Spending breakdown view" className="flex rounded-lg bg-slate-100 p-1 gap-0.5 text-sm">
+          {([
+            ['category', 'By Category'],
+            ['person', 'By Person'],
+          ] as const).map(([value, label]) => (
+            <button
+              key={value}
+              type="button"
+              aria-pressed={view === value}
+              onClick={() => setView(value)}
+              className={`px-3 py-2 rounded-md font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                view === value ? 'bg-white shadow-sm text-slate-900' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
         </div>
       </div>
 
-      {view === 'category' ? (
-        categoryData.length > 0 ? (
-          <div className="flex flex-col md:flex-row items-center md:items-start gap-4">
-            <ResponsiveContainer width="100%" height={280}>
-              <PieChart>
-                <Pie
-                  data={categoryData}
-                  cx="50%"
-                  cy="50%"
-                  innerRadius={60}
-                  outerRadius={100}
-                  dataKey="value"
-                  paddingAngle={2}
-                >
-                  {categoryData.map((entry, index) => (
-                    <Cell key={`cell-${index}`} fill={entry.color} />
-                  ))}
-                </Pie>
-                <Tooltip content={<CustomPieTooltip />} />
-                <Legend content={renderPieLegend} />
-              </PieChart>
-            </ResponsiveContainer>
-          </div>
-        ) : (
-          <EmptyState title="No category data" />
-        )
-      ) : personData.length > 0 ? (
-        <ResponsiveContainer width="100%" height={Math.max(200, personData.length * 50)}>
-          <BarChart
-            data={personData}
-            layout="vertical"
-            margin={{ top: 5, right: 40, left: 0, bottom: 5 }}
-          >
-            <CartesianGrid strokeDasharray="3 3" horizontal={false} />
-            <XAxis type="number" tickFormatter={(v) => `$${v}`} />
-            <YAxis
-              type="category"
-              dataKey="name"
-              width={100}
-              tick={{ fontSize: 13 }}
-              tickFormatter={(v) => v.length > 15 ? `${v.slice(0, 15)}...` : v}
-            />
-            <Tooltip content={<CustomBarTooltip />} />
-            <Bar dataKey="value" radius={[0, 4, 4, 0]}>
-              {personData.map((entry, index) => (
-                <Cell key={`bar-${index}`} fill={entry.fill} />
-              ))}
-            </Bar>
-          </BarChart>
-        </ResponsiveContainer>
+      {missingConversions > 0 && (
+        <p role="status" className="mb-4 text-sm rounded-md bg-amber-50 border border-amber-200 text-amber-900 p-3">
+          {missingConversions === 1
+            ? '1 expense excluded because its conversion is unavailable.'
+            : `${missingConversions} expenses excluded because their conversions are unavailable.`}
+        </p>
+      )}
+
+      {data.length === 0 ? (
+        <EmptyState title="No spending data to show" />
       ) : (
-        <EmptyState title="No person data" />
+        <div className="grid md:grid-cols-2 gap-4 items-center">
+          <div className="min-w-0" aria-hidden="true">
+            {view === 'category' ? (
+              <ResponsiveContainer width="100%" height={240}>
+                <PieChart>
+                  <Pie data={categoryData} cx="50%" cy="50%" innerRadius={50} outerRadius={90} dataKey="value" paddingAngle={2}>
+                    {categoryData.map((entry, index) => <Cell key={`cell-${index}`} fill={entry.color} />)}
+                  </Pie>
+                  <Tooltip formatter={(value) => currency(Number(value))} />
+                </PieChart>
+              </ResponsiveContainer>
+            ) : (
+              <ResponsiveContainer width="100%" height={Math.max(200, personData.length * 38)}>
+                <BarChart data={personData} layout="vertical" margin={{ top: 4, right: 8, left: 0, bottom: 4 }}>
+                  <CartesianGrid strokeDasharray="3 3" horizontal={false} />
+                  <XAxis type="number" tickFormatter={currency} tick={{ fontSize: 11 }} />
+                  <YAxis type="category" dataKey="name" width={80} tick={{ fontSize: 12 }} tickFormatter={(value) => value.length > 12 ? `${value.slice(0, 12)}…` : value} />
+                  <Tooltip formatter={(value) => currency(Number(value))} />
+                  <Bar dataKey="value" radius={[0, 4, 4, 0]}>
+                    {personData.map((entry, index) => <Cell key={`bar-${index}`} fill={entry.color} />)}
+                  </Bar>
+                </BarChart>
+              </ResponsiveContainer>
+            )}
+          </div>
+
+          <ul className="space-y-2 min-w-0 text-sm" aria-label={view === 'category' ? 'Spending by category' : 'Spending by payer'}>
+            {data.map((entry, index) => (
+              <li key={index} className="flex items-start gap-2 border-b border-slate-100 py-2">
+                <span aria-hidden="true" className="mt-1 inline-block w-3 h-3 rounded-full shrink-0" style={{ backgroundColor: entry.color }} />
+                <span className="text-slate-700 flex-1 min-w-0 break-words">{entry.name}</span>
+                <span className="font-semibold text-right break-words max-w-[45%]">{currency(entry.value)}</span>
+                <span className="text-slate-500 text-xs w-10 shrink-0 text-right">{totalAmount ? Math.round(entry.value / totalAmount * 100) : 0}%</span>
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
     </div>
   );

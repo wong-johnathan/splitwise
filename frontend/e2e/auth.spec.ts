@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test';
-import { authenticate, TEST_AUTH_HEADERS } from './helpers';
+import { authenticate } from './helpers';
 
 const uniqueId = () => `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 let testEmail = '';
@@ -25,7 +25,7 @@ test.describe('Auth Flow', () => {
 
     await page.goto('/dashboard');
     await expect(page).toHaveURL(/\/dashboard/);
-    await expect(page.getByText('Your Groups')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Your Groups' })).toBeVisible();
   });
 
   test('user can create group and add expense end-to-end', async ({ page }) => {

@@ -3,10 +3,24 @@ import { query, pool } from '../db/pool';
 import { requireAuth, AuthRequest } from '../middleware/auth';
 import { broadcastToGroup } from '../services/websocket';
 import { logActivity } from '../services/activity-log';
-import { getRate } from '../services/exchange-rate';
+import { expenseSplits, positiveMoneyCents, transactionCurrency, TransactionValidationError } from '../services/transaction-amounts';
 
 const router = Router();
 router.use(requireAuth);
+
+// Keep categories tied to the selected group and report a clear validation
+// error if a category was deleted since the expense form loaded.
+async function expenseCategory(groupId: number, categoryId: unknown): Promise<number | null> {
+  if (categoryId == null) return null;
+  if (typeof categoryId !== 'number' || !Number.isInteger(categoryId)) {
+    throw new TransactionValidationError('Invalid category');
+  }
+  const result = await query('SELECT id FROM categories WHERE group_id = $1 AND id = $2', [groupId, categoryId]);
+  if (result.rows.length === 0) {
+    throw new TransactionValidationError('Selected category is no longer available in this group');
+  }
+  return categoryId;
+}
 
 // POST /api/expenses — create expense with splits
 router.post('/', async (req: AuthRequest, res) => {
@@ -17,79 +31,57 @@ router.post('/', async (req: AuthRequest, res) => {
       return res.status(400).json({ error: 'groupId, description, and amount are required' });
     }
 
-    const numAmount = parseFloat(amount);
-    if (isNaN(numAmount) || numAmount <= 0) {
-      return res.status(400).json({ error: 'Amount must be a positive number' });
-    }
+    const numCents = positiveMoneyCents(amount);
+    const numAmount = numCents / 100;
 
-    // Verify user is a group member
+    // Fetch group settings and the participant list, then validate the full
+    // transaction before writing any rows.
     const memberCheck = await query(
-      'SELECT 1 FROM group_members WHERE group_id = $1 AND user_id = $2',
+      `SELECT g.base_currency, g.multi_currency FROM groups g
+       JOIN group_members gm ON gm.group_id = g.id
+       WHERE g.id = $1 AND gm.user_id = $2`,
       [groupId, req.userId]
     );
     if (memberCheck.rows.length === 0) {
       return res.status(403).json({ error: 'You are not a member of this group' });
     }
-
+    const members = await query('SELECT user_id FROM group_members WHERE group_id = $1 ORDER BY user_id', [groupId]);
+    const groupMemberIds = members.rows.map(row => row.user_id);
     const payerId = paidBy || req.userId;
-    const expenseCurrency = currency || 'SGD';
-    const rate = fxRate !== undefined ? parseFloat(fxRate) : await getRate(expenseCurrency, 'SGD').catch(() => 1);
-    const amountInBase = Math.round(numAmount * rate * 100) / 100;
-
-    const expenseResult = await query(
-      `INSERT INTO expenses (group_id, paid_by, description, amount, split_method, expense_date, category_id, currency, amount_in_base, fx_rate)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
-      [groupId, payerId, description, numAmount, splitMethod || 'equal', date || new Date(), categoryId || null, expenseCurrency, amountInBase, rate]
-    );
-
-    const expenseId = expenseResult.rows[0].id;
-
-    if (splitMethod === 'equal' || !splitMethod) {
-      let membersToDivide: number[];
-      if (Array.isArray(memberIds) && memberIds.length > 0) {
-        membersToDivide = memberIds;
-      } else {
-        const members = await query(
-          'SELECT user_id FROM group_members WHERE group_id = $1 ORDER BY user_id',
-          [groupId]
-        );
-        membersToDivide = members.rows.map((r: any) => r.user_id);
-      }
-
-      const memberCount = membersToDivide.length;
-      const baseShare = Math.floor((numAmount * 100) / memberCount) / 100;
-      const remainder = Math.round((numAmount - baseShare * memberCount) * 100) / 100;
-
-      for (let i = 0; i < memberCount; i++) {
-        const shareAmount = i === 0 ? baseShare + remainder : baseShare;
-        await query(
-          'INSERT INTO expense_splits (expense_id, user_id, amount) VALUES ($1, $2, $3)',
-          [expenseId, membersToDivide[i], shareAmount]
-        );
-      }
-    } else if (splitMethod === 'custom' && Array.isArray(splits)) {
-      for (const split of splits) {
-        if (!split.userId || !split.amount) continue;
-        await query(
-          'INSERT INTO expense_splits (expense_id, user_id, amount) VALUES ($1, $2, $3)',
-          [expenseId, split.userId, parseFloat(split.amount)]
-        );
-      }
-    } else if (splitMethod === 'percentage' && Array.isArray(splits)) {
-      for (const split of splits) {
-        if (!split.userId || !split.amount) continue;
-        await query(
-          'INSERT INTO expense_splits (expense_id, user_id, amount, percentage) VALUES ($1, $2, $3, $4)',
-          [expenseId, split.userId, parseFloat(split.amount), split.percentage != null ? parseFloat(split.percentage) : null]
-        );
-      }
+    if (!groupMemberIds.includes(payerId)) {
+      return res.status(400).json({ error: 'Payer must be a group member' });
     }
+    const method = splitMethod || 'equal';
+    const validatedSplits = expenseSplits(numCents, method, groupMemberIds, memberIds, splits);
+    const selectedCategory = await expenseCategory(groupId, categoryId);
+    const { currency: expenseCurrency, rate, amountInBase } = await transactionCurrency(memberCheck.rows[0], numCents, currency, fxRate);
 
-    // Return the expense with splits
-    const splitsResult = await query(
-      'SELECT * FROM expense_splits WHERE expense_id = $1',
-      [expenseId]
-    );
+    const client = await pool.connect();
+    let expenseResult;
+    let splitsResult;
+    try {
+      await client.query('BEGIN');
+      expenseResult = await client.query(
+        `INSERT INTO expenses (group_id, paid_by, description, amount, split_method, expense_date, category_id, currency, amount_in_base, fx_rate)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
+        [groupId, payerId, description, numAmount, method, date || new Date(), selectedCategory, expenseCurrency, amountInBase, rate]
+      );
+      const expenseId = expenseResult.rows[0].id;
+      for (const split of validatedSplits) {
+        await client.query(
+          'INSERT INTO expense_splits (expense_id, user_id, amount, percentage) VALUES ($1, $2, $3, $4)',
+          [expenseId, split.userId, split.amount, split.percentage ?? null]
+        );
+      }
+      splitsResult = await client.query('SELECT * FROM expense_splits WHERE expense_id = $1 ORDER BY id', [expenseId]);
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
+    const expenseId = expenseResult.rows[0].id;
 
     res.status(201).json({
       expense: { ...expenseResult.rows[0], amount: parseFloat(expenseResult.rows[0].amount) },
@@ -100,16 +92,17 @@ router.post('/', async (req: AuthRequest, res) => {
     broadcastToGroup(groupId, { type: 'expense_created', data: { expenseId } });
 
     // Log activity
-    const splitDesc = splitMethod === 'equal'
+    const splitDesc = method === 'equal'
       ? `split equally among ${Array.isArray(memberIds) ? memberIds.length : 'all'}`
-      : splitMethod === 'custom' ? 'split custom' : 'split by percentage';
+      : method === 'custom' ? 'split custom' : 'split by percentage';
     logActivity({
       groupId, actorId: req.userId!, actionType: 'created', entityType: 'expense',
       entityId: expenseId,
-      description: `created "${description}" ($${numAmount.toFixed(2)}, ${splitDesc})`,
+      description: `created "${description}" (${expenseCurrency} ${numAmount.toFixed(2)}, ${splitDesc})`,
       metadata: { description, amount: numAmount, splitMethod, paidBy: payerId },
     }).catch(console.error);
   } catch (err) {
+    if (err instanceof TransactionValidationError) return res.status(400).json({ error: err.message });
     console.error('Create expense error:', err);
     res.status(500).json({ error: 'Internal server error' });
   }
@@ -176,6 +169,9 @@ router.get('/', async (req: AuthRequest, res) => {
       paid_by: p.from_user,
       paid_by_name: p.from_name,
       amount: parseFloat(p.amount),
+      currency: p.currency,
+      amount_in_base: p.amount_in_base,
+      fx_rate: p.fx_rate,
       expense_date: p.date,
       created_at: p.created_at,
       note: p.note,
@@ -271,15 +267,14 @@ router.put('/:id', async (req: AuthRequest, res) => {
       return res.status(400).json({ error: 'description and amount are required' });
     }
 
-    const numAmount = parseFloat(amount);
-    if (isNaN(numAmount) || numAmount <= 0) {
-      return res.status(400).json({ error: 'Amount must be a positive number' });
-    }
+    const numCents = positiveMoneyCents(amount);
+    const numAmount = numCents / 100;
 
     // Verify expense exists and user is a group member
     const existing = await query(
-      `SELECT e.*, gm.user_id AS member_check
+      `SELECT e.*, gm.user_id AS member_check, g.base_currency, g.multi_currency
        FROM expenses e
+       JOIN groups g ON g.id = e.group_id
        JOIN group_members gm ON gm.group_id = e.group_id AND gm.user_id = $2
        WHERE e.id = $1`,
       [expenseId, req.userId]
@@ -293,12 +288,16 @@ router.put('/:id', async (req: AuthRequest, res) => {
     const payerId = paidBy || existing.rows[0].paid_by;
     const expenseDate = date || existing.rows[0].expense_date;
     const method = splitMethod || 'equal';
-    const expenseCurrency = currency || existing.rows[0].currency || 'SGD';
-    const rate = fxRate !== undefined ? parseFloat(fxRate)
-      : numAmount !== parseFloat(existing.rows[0].amount) || currency
-        ? await getRate(expenseCurrency, 'SGD').catch(() => 1)
-        : parseFloat(existing.rows[0].fx_rate || '1');
-    const amountInBase = Math.round(numAmount * rate * 100) / 100;
+    const members = await query('SELECT user_id FROM group_members WHERE group_id = $1 ORDER BY user_id', [groupId]);
+    const groupMemberIds = members.rows.map(row => row.user_id);
+    if (!groupMemberIds.includes(payerId)) {
+      return res.status(400).json({ error: 'Payer must be a group member' });
+    }
+    const validatedSplits = expenseSplits(numCents, method, groupMemberIds, memberIds, splits);
+    const selectedCategory = await expenseCategory(groupId, categoryId);
+    const { currency: expenseCurrency, rate, amountInBase } = await transactionCurrency(
+      existing.rows[0], numCents, currency, fxRate, existing.rows[0]
+    );
 
     const client = await pool.connect();
     try {
@@ -310,52 +309,18 @@ router.put('/:id', async (req: AuthRequest, res) => {
          SET description = $1, amount = $2, paid_by = $3, split_method = $4, expense_date = $5, category_id = $6,
              currency = $7, amount_in_base = $8, fx_rate = $9
          WHERE id = $10 RETURNING *`,
-        [description, numAmount, payerId, method, expenseDate, categoryId || null, expenseCurrency, amountInBase, rate, expenseId]
+        [description, numAmount, payerId, method, expenseDate, selectedCategory, expenseCurrency, amountInBase, rate, expenseId]
       );
 
       // 2. Delete existing splits
       await client.query('DELETE FROM expense_splits WHERE expense_id = $1', [expenseId]);
 
-      // 3. Insert new splits
-      if (method === 'equal') {
-        let membersToDivide: number[];
-        if (Array.isArray(memberIds) && memberIds.length > 0) {
-          membersToDivide = memberIds;
-        } else {
-          const membersResult = await client.query(
-            'SELECT user_id FROM group_members WHERE group_id = $1 ORDER BY user_id',
-            [groupId]
-          );
-          membersToDivide = membersResult.rows.map((r: any) => r.user_id);
-        }
-
-        const memberCount = membersToDivide.length;
-        const baseShare = Math.floor((numAmount * 100) / memberCount) / 100;
-        const remainder = Math.round((numAmount - baseShare * memberCount) * 100) / 100;
-
-        for (let i = 0; i < memberCount; i++) {
-          const shareAmount = i === 0 ? baseShare + remainder : baseShare;
-          await client.query(
-            'INSERT INTO expense_splits (expense_id, user_id, amount) VALUES ($1, $2, $3)',
-            [expenseId, membersToDivide[i], shareAmount]
-          );
-        }
-      } else if (method === 'custom' && Array.isArray(splits)) {
-        for (const split of splits) {
-          if (!split.userId || !split.amount) continue;
-          await client.query(
-            'INSERT INTO expense_splits (expense_id, user_id, amount) VALUES ($1, $2, $3)',
-            [expenseId, split.userId, parseFloat(split.amount)]
-          );
-        }
-      } else if (method === 'percentage' && Array.isArray(splits)) {
-        for (const split of splits) {
-          if (!split.userId || !split.amount) continue;
-          await client.query(
-            'INSERT INTO expense_splits (expense_id, user_id, amount, percentage) VALUES ($1, $2, $3, $4)',
-            [expenseId, split.userId, parseFloat(split.amount), split.percentage != null ? parseFloat(split.percentage) : null]
-          );
-        }
+      // 3. Insert validated splits
+      for (const split of validatedSplits) {
+        await client.query(
+          'INSERT INTO expense_splits (expense_id, user_id, amount, percentage) VALUES ($1, $2, $3, $4)',
+          [expenseId, split.userId, split.amount, split.percentage ?? null]
+        );
       }
 
       await client.query('COMMIT');
@@ -383,7 +348,7 @@ router.put('/:id', async (req: AuthRequest, res) => {
       const oldAmount = parseFloat(oldExpense.amount);
       const descParts: string[] = [];
       if (oldExpense.description !== description) descParts.push(`"${oldExpense.description}" → "${description}"`);
-      if (Math.abs(oldAmount - numAmount) > 0.001) descParts.push(`$${oldAmount.toFixed(2)} → $${numAmount.toFixed(2)}`);
+      if (Math.abs(oldAmount - numAmount) > 0.001) descParts.push(`${oldExpense.currency} ${oldAmount.toFixed(2)} → ${expenseCurrency} ${numAmount.toFixed(2)}`);
       const name = description || oldExpense.description;
       const updateDesc = descParts.length > 0
         ? `updated "${name}" (${descParts.join(', ')})`
@@ -404,6 +369,7 @@ router.put('/:id', async (req: AuthRequest, res) => {
       client.release();
     }
   } catch (err) {
+    if (err instanceof TransactionValidationError) return res.status(400).json({ error: err.message });
     console.error('Update expense error:', err);
     res.status(500).json({ error: 'Internal server error' });
   }
@@ -447,7 +413,7 @@ router.delete('/:id', async (req: AuthRequest, res) => {
     logActivity({
       groupId: expense.group_id, actorId: req.userId!, actionType: 'deleted',
       entityType: 'expense', entityId: expenseId,
-      description: `deleted "${expense.description}" ($${expAmount.toFixed(2)})`,
+      description: `deleted "${expense.description}" (${expense.currency} ${expAmount.toFixed(2)})`,
       metadata: { description: expense.description, amount: expAmount },
     }).catch(console.error);
   } catch (err) {

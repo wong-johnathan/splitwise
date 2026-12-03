@@ -29,7 +29,7 @@ A full-stack **Splitwise clone** for splitting expenses with friends. Built with
 
 **Key design decisions:**
 - **No Next.js.** Simple SPA + REST API keeps the stack clean and easy to extend.
-- **JWT auth** (bcrypt + jsonwebtoken) — no external OAuth dependency.
+- **Google OAuth + JWT** — sign in with Google, then use a signed session token.
 - **Raw SQL** migrations via `docker-entrypoint-initdb.d` — zero ORM overhead.
 - **Debt simplification** algorithm minimises the number of transactions needed to settle a group.
 
@@ -74,9 +74,9 @@ Visit **[http://localhost:5173](http://localhost:5173)**
 
 ## Quick Tour
 
-### 1. Register an account
+### 1. Sign in
 
-Open the app and toggle to **Register**. Sign up with any email, name, and password (min 6 chars).
+Use **Sign in with Google**. Configure the Google OAuth client for your deployment before signing in. The dashboard shows what you owe, what you are owed, and your net balance separately for each group base currency. Search groups by name or filter by balance.
 
 ### 2. Create a group
 
@@ -86,19 +86,22 @@ Click **New Group** → name it "Trip to Bali" → create. You're automatically 
 
 Click into a group → **Add Expense**.
 
-- **Equal split** (default): enter an amount and it's split evenly among all members.
-- **Custom split**: manually assign how much each person owes.
+- **Equal split** (default): select the participating members and divide the amount evenly.
+- **Percentages**: assign percentages that add up to 100%.
+- **Exact amounts**: manually assign how much each selected person owes.
+
+A live split preview shows each member’s actual share, including rounding to cents. Multi-currency groups show the transaction currency and its converted base-currency amount.
 
 ### 4. View balances
 
 The group detail page shows:
-- Each member's net balance (green = owed money, red = owes money)
-- Simplified "who owes whom" debts
-- Full expense list with per-person splits
+- Your balance and each member’s net balance, with explicit owed/owing labels
+- Simplified “who owes whom” debts in the group base currency
+- Searchable transaction history (expenses and settlements), per-person splits, category spending, and activity history
 
 ### 5. Settle up
 
-Click **Settle Up** → select a debt → record the payment. Payment history is tracked for transparency.
+Click **Settle Up** → select a debt → record the payment. A preview shows the payment direction, amount, and any remaining or excess balance. Payment history is recorded with its actual settlement date and currency.
 
 ---
 
@@ -110,8 +113,7 @@ All endpoints return JSON. Protected routes require `Authorization: Bearer <toke
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `POST` | `/api/auth/register` | Create account — `{ email, name, password }` |
-| `POST` | `/api/auth/login` | Sign in — `{ email, password }` |
+| `POST` | `/api/auth/google` | Sign in with a Google credential — `{ credential }` |
 | `GET` | `/api/auth/me` | Get current user profile (protected) |
 
 ### Groups
@@ -210,10 +212,10 @@ npm install
 # Start postgres and redis manually, then:
 DATABASE_URL=postgres://... REDIS_URL=redis://... JWT_SECRET=dev npm run dev
 
-# Frontend
+# Frontend (in a separate terminal)
 cd frontend
 npm install
-npm run dev
+BACKEND_PROXY_TARGET=http://localhost:4000 npm run dev
 ```
 
 ### Adding a migration
@@ -248,7 +250,7 @@ docker compose exec -T postgres psql -U spliteasy < backend/src/db/migrations/<y
 | **Backend** | Express.js + TypeScript + pg + Zod |
 | **Frontend** | React 19 + Vite + TypeScript |
 | **UI** | Tailwind CSS + shadcn/ui |
-| **Auth** | JWT (jsonwebtoken + bcrypt) |
+| **Auth** | Google OAuth + JWT (jsonwebtoken) |
 | **API** | REST (JSON) |
 
 ---
@@ -264,10 +266,10 @@ users ──┬── groups (created_by)
 ```
 
 Key tables:
-- **users** — email/password JWT auth
+- **users** — Google OAuth identities and profiles
 - **groups** — expense-sharing groups
 - **group_members** — many-to-many user↔group
-- **expenses** — transactions with split method (equal/custom)
+- **expenses** — transactions with split method (equal/custom/percentage)
 - **expense_splits** — per-person share of each expense
 - **payments** — settle-up records
 
@@ -281,9 +283,14 @@ Key tables:
 - [ ] Recurring expenses (rent, subscriptions)
 - [x] Spending breakdown charts
 - [x] Multi-currency with FX rates
+- [x] Search and balance filters, transaction search and settlement filters
+- [x] Accurate split and settlement previews
 - [ ] Email invite system
 - [ ] Dark mode
 - [ ] Export to CSV
+- [ ] Payment reminders and notifications
+- [ ] Group archiving and non-group expenses
+- [ ] Flexible multiple-payer expenses
 
 ---
 

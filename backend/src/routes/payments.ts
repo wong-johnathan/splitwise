@@ -3,7 +3,7 @@ import { query } from '../db/pool';
 import { requireAuth, AuthRequest } from '../middleware/auth';
 import { broadcastToGroup } from '../services/websocket';
 import { logActivity } from '../services/activity-log';
-import { getRate } from '../services/exchange-rate';
+import { positiveMoneyCents, transactionCurrency, TransactionValidationError } from '../services/transaction-amounts';
 
 const router = Router();
 router.use(requireAuth);
@@ -17,19 +17,18 @@ router.post('/', async (req: AuthRequest, res) => {
       return res.status(400).json({ error: 'groupId, toUser, and amount are required' });
     }
 
-    const numAmount = parseFloat(amount);
-    if (isNaN(numAmount) || numAmount <= 0) {
-      return res.status(400).json({ error: 'Amount must be a positive number' });
-    }
+    const numCents = positiveMoneyCents(amount);
+    const numAmount = numCents / 100;
 
     // fromUser defaults to current user, but can be set to record someone else paying
     const payer = fromUser || req.userId;
 
     // Verify both users are group members
     const memberCheck = await query(
-      `SELECT 1 FROM group_members
-       WHERE group_id = $1 AND user_id IN ($2, $3)
-       GROUP BY group_id
+      `SELECT g.base_currency, g.multi_currency FROM group_members gm
+       JOIN groups g ON g.id = gm.group_id
+       WHERE gm.group_id = $1 AND gm.user_id IN ($2, $3)
+       GROUP BY g.id
        HAVING COUNT(*) = 2`,
       [groupId, payer, toUser]
     );
@@ -39,9 +38,9 @@ router.post('/', async (req: AuthRequest, res) => {
 
     // Use provided date or default to now
     const paymentDate = date || new Date().toISOString();
-    const paymentCurrency = currency || 'SGD';
-    const rate = fxRate !== undefined ? parseFloat(fxRate) : await getRate(paymentCurrency, 'SGD').catch(() => 1);
-    const amountInBase = Math.round(numAmount * rate * 100) / 100;
+    const { currency: paymentCurrency, rate, amountInBase } = await transactionCurrency(
+      memberCheck.rows[0], numCents, currency, fxRate
+    );
 
     const result = await query(
       `INSERT INTO payments (group_id, from_user, to_user, amount, note, date, currency, amount_in_base, fx_rate)
@@ -63,10 +62,11 @@ router.post('/', async (req: AuthRequest, res) => {
     logActivity({
       groupId, actorId: req.userId!, actionType: 'created', entityType: 'payment',
       entityId: payment.id,
-      description: `recorded a settlement ($${numAmount.toFixed(2)}) from ${payerName} to ${toName}`,
+      description: `recorded a settlement (${paymentCurrency} ${numAmount.toFixed(2)}) from ${payerName} to ${toName}`,
       metadata: { fromUser: payer, toUser, amount: numAmount, note: note || null },
     }).catch(console.error);
   } catch (err) {
+    if (err instanceof TransactionValidationError) return res.status(400).json({ error: err.message });
     console.error('Create payment error:', err);
     res.status(500).json({ error: 'Internal server error' });
   }
@@ -142,7 +142,7 @@ router.delete('/:id', async (req: AuthRequest, res) => {
     logActivity({
       groupId: payment.group_id, actorId: req.userId!, actionType: 'deleted',
       entityType: 'payment', entityId: paymentId,
-      description: `deleted a settlement ($${parseFloat(payment.amount).toFixed(2)}) from ${payment.from_name} to ${payment.to_name}`,
+      description: `deleted a settlement (${payment.currency} ${parseFloat(payment.amount).toFixed(2)}) from ${payment.from_name} to ${payment.to_name}`,
       metadata: { fromUser: payment.from_user, toUser: payment.to_user, amount: parseFloat(payment.amount) },
     }).catch(console.error);
   } catch (err) {
@@ -163,8 +163,9 @@ router.put('/:id', async (req: AuthRequest, res) => {
 
     // Verify payment exists and user is involved
     const existing = await query(
-      `SELECT p.*, fu.name AS from_name, tu.name AS to_name
+      `SELECT p.*, fu.name AS from_name, tu.name AS to_name, g.base_currency, g.multi_currency
        FROM payments p
+       JOIN groups g ON g.id = p.group_id
        JOIN users fu ON fu.id = p.from_user
        JOIN users tu ON tu.id = p.to_user
        WHERE p.id = $1`,
@@ -178,19 +179,13 @@ router.put('/:id', async (req: AuthRequest, res) => {
     const payment = existing.rows[0];
     const groupId = payment.group_id;
 
-    const numAmount = amount !== undefined ? parseFloat(amount) : payment.amount;
-    if (isNaN(numAmount) || numAmount <= 0) {
-      return res.status(400).json({ error: 'Amount must be a positive number' });
-    }
-
+    const numCents = positiveMoneyCents(amount ?? payment.amount);
+    const numAmount = numCents / 100;
     const updatedNote = note !== undefined ? (note || null) : payment.note;
     const updatedDate = date || payment.date;
-    const paymentCurrency = currency || payment.currency || 'SGD';
-    const rate = fxRate !== undefined ? parseFloat(fxRate)
-      : numAmount !== parseFloat(payment.amount) || currency
-        ? await getRate(paymentCurrency, 'SGD').catch(() => 1)
-        : parseFloat(payment.fx_rate || '1');
-    const amountInBase = Math.round(numAmount * rate * 100) / 100;
+    const { currency: paymentCurrency, rate, amountInBase } = await transactionCurrency(
+      payment, numCents, currency, fxRate, payment
+    );
 
     const result = await query(
       `UPDATE payments SET amount = $1, note = $2, date = $3, currency = $4, amount_in_base = $5, fx_rate = $6 WHERE id = $7 RETURNING *`,
@@ -208,7 +203,7 @@ router.put('/:id', async (req: AuthRequest, res) => {
     // Log activity
     const oldAmount = parseFloat(payment.amount);
     const descParts: string[] = [];
-    if (Math.abs(oldAmount - numAmount) > 0.001) descParts.push(`amount $${oldAmount.toFixed(2)} → $${numAmount.toFixed(2)}`);
+    if (Math.abs(oldAmount - numAmount) > 0.001) descParts.push(`amount ${payment.currency} ${oldAmount.toFixed(2)} → ${paymentCurrency} ${numAmount.toFixed(2)}`);
     const fromTo = `from ${payment.from_name} to ${payment.to_name}`;
     const updateDesc = descParts.length > 0
       ? `updated settlement ${fromTo} (${descParts.join(', ')})`
@@ -220,6 +215,7 @@ router.put('/:id', async (req: AuthRequest, res) => {
       metadata: { old: { amount: parseFloat(payment.amount) }, new: { amount: numAmount } },
     }).catch(console.error);
   } catch (err) {
+    if (err instanceof TransactionValidationError) return res.status(400).json({ error: err.message });
     console.error('Update payment error:', err);
     res.status(500).json({ error: 'Internal server error' });
   }

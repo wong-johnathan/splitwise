@@ -72,8 +72,8 @@ async function seed() {
 
   // Create expenses
   const exp1 = await pool.query(
-    `INSERT INTO expenses (group_id, paid_by, description, amount, split_method, expense_date)
-     VALUES ($1, $2, 'Dinner at beach club', 60, 'equal', '2025-06-10') RETURNING id`,
+    `INSERT INTO expenses (group_id, paid_by, description, amount, split_method, expense_date, currency, amount_in_base, fx_rate)
+     VALUES ($1, $2, 'Dinner at beach club', 60, 'equal', '2025-06-10', 'SGD', 60, 1) RETURNING id`,
     [groupId, aliceId]
   );
   const exp1Id = exp1.rows[0].id;
@@ -83,8 +83,8 @@ async function seed() {
   );
 
   const exp2 = await pool.query(
-    `INSERT INTO expenses (group_id, paid_by, description, amount, split_method, expense_date)
-     VALUES ($1, $2, 'Taxi to airport', 30, 'equal', '2025-06-09') RETURNING id`,
+    `INSERT INTO expenses (group_id, paid_by, description, amount, split_method, expense_date, currency, amount_in_base, fx_rate)
+     VALUES ($1, $2, 'Taxi to airport', 30, 'equal', '2025-06-09', 'SGD', 30, 1) RETURNING id`,
     [groupId, bobId]
   );
   const exp2Id = exp2.rows[0].id;
@@ -94,8 +94,8 @@ async function seed() {
   );
 
   const exp3 = await pool.query(
-    `INSERT INTO expenses (group_id, paid_by, description, amount, split_method, expense_date)
-     VALUES ($1, $2, 'Hotel booking', 150, 'equal', '2025-06-11') RETURNING id`,
+    `INSERT INTO expenses (group_id, paid_by, description, amount, split_method, expense_date, currency, amount_in_base, fx_rate)
+     VALUES ($1, $2, 'Hotel booking', 150, 'equal', '2025-06-11', 'SGD', 150, 1) RETURNING id`,
     [groupId, charlieId]
   );
   const exp3Id = exp3.rows[0].id;
