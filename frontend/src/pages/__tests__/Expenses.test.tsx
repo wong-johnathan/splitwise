@@ -74,38 +74,139 @@ describe('Expense forms', () => {
     })));
   });
 
-  it('only totals selected participants, shows the unallocated amount, and disables invalid custom splits', async () => {
+  it('initializes exact shares, adjusts the remaining participant and retains fixed amounts', async () => {
     renderExpense();
     await fillBasics();
     fireEvent.click(screen.getByRole('button', { name: 'Exact amounts' }));
+    expect(screen.getByLabelText('Alice amount')).toHaveValue(3.34);
+    expect(screen.getByLabelText('Ben amount')).toHaveValue(3.33);
+    expect(screen.getByLabelText('Cara amount')).toHaveValue(3.33);
+    expect(screen.getByLabelText('Cara amount')).toHaveAttribute('readonly');
+    expect(screen.getByLabelText('Remaining share')).toHaveValue('3');
     fireEvent.change(screen.getByLabelText('Alice amount'), { target: { value: '4' } });
     fireEvent.change(screen.getByLabelText('Ben amount'), { target: { value: '4' } });
-    fireEvent.change(screen.getByLabelText('Cara amount'), { target: { value: '2' } });
+    expect(screen.getByLabelText('Cara amount')).toHaveValue(2);
     expect(screen.getByRole('button', { name: 'Add Expense' })).toBeEnabled();
     fireEvent.click(screen.getByRole('checkbox', { name: /cara/i }));
-    expect(screen.getByText(/€2.00 remaining/i)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Add Expense' })).toBeDisabled();
-    fireEvent.change(screen.getByLabelText('Ben amount'), { target: { value: '6' } });
-    expect(screen.getByText(/fully allocated/i)).toBeInTheDocument();
+    expect(screen.getByLabelText('Remaining share')).toHaveValue('2');
+    expect(screen.getByLabelText('Ben amount')).toHaveValue(6);
+    expect(screen.getByLabelText('Ben amount')).toHaveAttribute('readonly');
     fireEvent.click(screen.getByRole('button', { name: 'Add Expense' }));
     await waitFor(() => expect(api.createExpense).toHaveBeenCalledWith(expect.objectContaining({
-      splits: [{ userId: 1, amount: 4 }, { userId: 2, amount: 6 }],
+      memberIds: [1, 2], splits: [{ userId: 1, amount: 4 }, { userId: 2, amount: 6 }],
     })));
   });
 
-  it('allocates exact cents in a percentage split and sends the displayed amounts', async () => {
+  it('blocks overallocated exact splits and automatically adjusts to edited totals', async () => {
+    vi.mocked(api.getExpense).mockResolvedValue({
+      expense: { group_id: 1, description: 'Dinner', amount: 10, paid_by: 2, split_method: 'custom', currency: 'EUR' },
+      splits: [{ user_id: 1, amount: 4 }, { user_id: 2, amount: 6 }],
+    });
+    renderExpense(true);
+    const amount = await screen.findByLabelText(/amount \(EUR\)/i);
+    expect(screen.getByLabelText('Alice amount')).toHaveValue(4);
+    expect(screen.getByLabelText('Ben amount')).toHaveValue(6);
+    fireEvent.change(amount, { target: { value: '12.01' } });
+    expect(screen.getByLabelText('Alice amount')).toHaveValue(4);
+    expect(screen.getByLabelText('Ben amount')).toHaveValue(8.01);
+    expect(screen.getByRole('button', { name: 'Save Changes' })).toBeEnabled();
+    fireEvent.change(amount, { target: { value: '3' } });
+    expect(screen.getByLabelText('Ben amount')).toHaveValue(null);
+    expect(screen.getByText(/€1.00 over the expense/i)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save Changes' })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('Alice amount'), { target: { value: '2' } });
+    expect(screen.getByLabelText('Ben amount')).toHaveValue(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(api.updateExpense).toHaveBeenCalledWith(8, expect.objectContaining({
+      amount: 3, splits: [{ userId: 1, amount: 2 }, { userId: 2, amount: 1 }],
+    })));
+  });
+
+  it('allocates exact cents in percentages with an automatic remaining percentage', async () => {
     renderExpense();
     await fillBasics('10.01');
     fireEvent.click(screen.getByRole('button', { name: 'Percentages' }));
+    expect(screen.getByLabelText('Alice percentage')).toHaveValue(33.34);
     fireEvent.change(screen.getByLabelText('Alice percentage'), { target: { value: '33.33' } });
     fireEvent.change(screen.getByLabelText('Ben percentage'), { target: { value: '33.33' } });
-    fireEvent.change(screen.getByLabelText('Cara percentage'), { target: { value: '33.34' } });
+    expect(screen.getByLabelText('Cara percentage')).toHaveValue(33.34);
+    expect(screen.getByLabelText('Cara percentage')).toHaveAttribute('readonly');
+    fireEvent.change(screen.getByLabelText('Alice percentage'), { target: { value: '80' } });
+    expect(screen.getByText(/13.33% over 100%/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Add Expense' })).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('Alice percentage'), { target: { value: '33.33' } });
     expect(screen.getByText(/fully allocated/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Add Expense' }));
     await waitFor(() => expect(api.createExpense).toHaveBeenCalledTimes(1));
     const splits = vi.mocked(api.createExpense).mock.calls[0][0].splits!;
     expect(splits.reduce((n, split) => n + Math.round(split.amount * 100), 0)).toBe(1001);
     expect(splits.map((s) => s.percentage)).toEqual([33.33, 33.33, 33.34]);
+  });
+
+  it('changes remaining-member designation without changing already allocated shares', async () => {
+    renderExpense();
+    await fillBasics();
+    fireEvent.click(screen.getByRole('button', { name: 'Exact amounts' }));
+    fireEvent.change(screen.getByLabelText('Alice amount'), { target: { value: '4' } });
+    fireEvent.change(screen.getByLabelText('Ben amount'), { target: { value: '2' } });
+    expect(screen.getByLabelText('Cara amount')).toHaveValue(4);
+    fireEvent.change(screen.getByLabelText('Remaining share'), { target: { value: '1' } });
+    expect(screen.getByLabelText('Alice amount')).toHaveValue(4);
+    expect(screen.getByLabelText('Alice amount')).toHaveAttribute('readonly');
+    expect(screen.getByLabelText('Cara amount')).not.toHaveAttribute('readonly');
+    fireEvent.change(screen.getByLabelText('Cara amount'), { target: { value: '5' } });
+    expect(screen.getByLabelText('Alice amount')).toHaveValue(3);
+    fireEvent.click(screen.getByRole('checkbox', { name: /cara/i }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /cara/i }));
+    expect(screen.getByLabelText('Cara amount')).toHaveValue(0);
+    expect(screen.getByLabelText('Alice amount')).toHaveValue(8);
+  });
+
+  it('seeds exact allocations when a total is first provided after selecting the method', async () => {
+    renderExpense();
+    fireEvent.change(await screen.findByLabelText(/description/i), { target: { value: 'Dinner' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Exact amounts' }));
+    fireEvent.change(screen.getByLabelText(/amount \(EUR\)/i), { target: { value: '10' } });
+    expect(screen.getByLabelText('Alice amount')).toHaveValue(3.34);
+    expect(screen.getByLabelText('Ben amount')).toHaveValue(3.33);
+    expect(screen.getByLabelText('Cara amount')).toHaveValue(3.33);
+  });
+
+  it('preserves valid unequal shares across mode changes and gives a single member the full allocation', async () => {
+    vi.mocked(api.getExpense).mockResolvedValue({
+      expense: { group_id: 1, description: 'Dinner', amount: 10, paid_by: 2, split_method: 'custom', currency: 'EUR' },
+      splits: [{ user_id: 1, amount: 2 }, { user_id: 2, amount: 8 }],
+    });
+    renderExpense(true);
+    await screen.findByLabelText('Alice amount');
+    fireEvent.click(screen.getByRole('button', { name: 'Percentages' }));
+    expect(screen.getByLabelText('Alice percentage')).toHaveValue(20);
+    expect(screen.getByLabelText('Ben percentage')).toHaveValue(80);
+    fireEvent.click(screen.getByRole('checkbox', { name: /ben/i }));
+    expect(screen.getByLabelText('Alice percentage')).toHaveValue(100);
+    fireEvent.click(screen.getByRole('button', { name: 'Exact amounts' }));
+    expect(screen.getByLabelText('Alice amount')).toHaveValue(10);
+    expect(screen.getByRole('button', { name: 'Save Changes' })).toBeEnabled();
+  });
+
+  it('explicitly reviews a legacy invalid stored total before allowing a corrected save', async () => {
+    vi.mocked(api.getExpense).mockResolvedValue({
+      expense: { group_id: 1, description: 'Legacy hotel', amount: 10, paid_by: 1, split_method: 'custom', currency: 'EUR' },
+      splits: [{ user_id: 1, amount: 6 }, { user_id: 2, amount: 3.99 }],
+    });
+    renderExpense(true);
+    expect(await screen.findByText('Saved split needs review')).toBeInTheDocument();
+    expect(screen.getByText(/€9.99.*€10.00/)).toBeInTheDocument();
+    expect(screen.getByLabelText('Alice amount')).toHaveValue(6);
+    expect(screen.getByLabelText('Ben amount')).toHaveValue(4);
+    expect(screen.getByRole('button', { name: 'Save Changes' })).toBeDisabled();
+    expect(api.updateExpense).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm reviewed split' }));
+    expect(screen.getByRole('button', { name: 'Save Changes' })).toBeEnabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }));
+    await waitFor(() => expect(api.updateExpense).toHaveBeenCalledWith(8, expect.objectContaining({
+      splits: [{ userId: 1, amount: 6 }, { userId: 2, amount: 4 }],
+    })));
   });
 
   it('shows a recoverable edit load error instead of spinning forever', async () => {

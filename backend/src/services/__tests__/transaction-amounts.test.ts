@@ -1,4 +1,4 @@
-import { expensePayers, expenseSplits, positiveMoneyCents, transactionCurrency } from '../transaction-amounts';
+import { expensePayers, expenseSplits, moneyCents, positiveMoneyCents, transactionCurrency } from '../transaction-amounts';
 import { getRate } from '../exchange-rate';
 jest.mock('../exchange-rate', () => ({ getRate: jest.fn() }));
 const mockGetRate = getRate as jest.Mock;
@@ -41,6 +41,51 @@ describe('transaction amounts', () => {
     expect(() => expenseSplits(100, 'custom', [1, 2], undefined, [
       { userId: 1, amount: 1.01 },
     ])).toThrow('Split amounts must add up');
+  });
+
+  it('validates decimal precision without silently rounding sub-cent strings or numbers', () => {
+    expect(moneyCents('10.01')).toBe(1001);
+    expect(moneyCents(' .5 ')).toBe(50);
+    expect(moneyCents('1.')).toBe(100);
+    expect(moneyCents(0.1 + 0.2)).toBe(30); // ordinary binary-floating-point noise
+    expect(moneyCents(9_999_999_999.99)).toBe(999_999_999_999);
+    for (const invalid of ['1.00000001', 1.00000001, '0x10', '1e-2', '10.001', '10000000000']) {
+      expect(() => moneyCents(invalid)).toThrow('at most two decimal places');
+    }
+  });
+
+  it('preserves all exact percentage cents, including largest remainder at one cent and the database limit', () => {
+    const ids = [1, 2, 3];
+    const percentages = [33.33, 33.33, 33.34];
+    const oneCent = ids.map((userId, i) => ({ userId, percentage: percentages[i], amount: i === 2 ? 0.01 : 0 }));
+    expect(expenseSplits(1, 'percentage', ids, ids, oneCent)).toEqual(oneCent);
+
+    const large = ids.map((userId, i) => ({
+      userId, percentage: percentages[i], amount: i === 2 ? 3_333_999_999.99 : 3_333_000_000,
+    }));
+    expect(expenseSplits(999_999_999_999, 'percentage', ids, ids, large)).toEqual(large);
+    expect(large.map(s => moneyCents(s.amount)).reduce((sum, cents) => sum + cents, 0)).toBe(999_999_999_999);
+
+    // The first row receives the cent when fractional remainders tie.
+    const tied = [{ userId: 2, amount: 5.01, percentage: 50 }, { userId: 1, amount: 5, percentage: 50 }];
+    expect(expenseSplits(1001, 'percentage', [1, 2], [2, 1], tied)).toEqual(tied);
+    expect(() => expenseSplits(1001, 'percentage', [1, 2], [1, 2], [
+      { userId: 1, amount: 5, percentage: 50 },
+      { userId: 2, amount: 5.01, percentage: 50 },
+    ])).toThrow('Split amounts must match');
+  });
+
+  it('requires explicit selected members and submitted rows to match, including zero shares', () => {
+    const ids = [1, 2, 3];
+    const custom = [{ userId: 1, amount: 1 }, { userId: 2, amount: 0 }];
+    expect(expenseSplits(100, 'custom', ids, [2, 1], custom)).toEqual(custom);
+    expect(expenseSplits(100, 'custom', ids, undefined, custom)).toEqual(custom);
+    for (const selected of [[1], [1, 3], [1, 1], [], null]) {
+      expect(() => expenseSplits(100, 'custom', ids, selected, custom)).toThrow('Split rows must match');
+    }
+    const percentages = [{ userId: 1, amount: 1, percentage: 100 }, { userId: 2, amount: 0, percentage: 0 }];
+    expect(expenseSplits(100, 'percentage', ids, [1, 2], percentages)).toEqual(percentages);
+    expect(() => expenseSplits(100, 'percentage', ids, [1], percentages)).toThrow('Split rows must match');
   });
 
   it('retains selected percentage splits that round to zero', () => {
