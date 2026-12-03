@@ -1,29 +1,30 @@
-import { useNavigate, useParams } from 'react-router-dom';
-import { useEffect, useState, useCallback } from 'react';
-import { api } from '@/api/client';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import { useEffect, useMemo, useRef, useState, useCallback } from 'react';
+import { api, ApiError } from '@/api/client';
 import { useAuth } from '@/hooks/use-auth';
 import { useGroupRealtime } from '@/hooks/use-realtime';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
 import Navbar from '@/components/layout/Navbar';
 import { LoadingSpinner } from '@/components/ui/loading';
 import { EmptyState } from '@/components/ui/empty-state';
-import { formatCurrency, formatDate, formatDateTime } from '@/lib/utils';
-import { formatCurrencyByCode, SUPPORTED_CURRENCIES, getCurrencySymbol } from '@/lib/currencies';
-import { Pencil, Trash2 } from 'lucide-react';
+import { formatDate } from '@/lib/utils';
+import { formatCurrencyByCode, SUPPORTED_CURRENCIES } from '@/lib/currencies';
+import { ArrowLeft, ArrowLeftRight, Pencil, Plus, Search, Trash2, UserPlus, Wallet } from 'lucide-react';
 import AddMemberDialog from '@/components/AddMemberDialog';
 import ActivityFeed from '@/components/ActivityFeed';
 import SpendingBreakdown from '@/components/SpendingBreakdown';
 import CollapsibleCard from '@/components/CollapsibleCard';
 
-interface Expense {
+interface Transaction {
   id: number;
   type?: string;
   description: string;
   amount: number;
   paid_by: number;
   paid_by_name: string;
-  split_method: string;
+  split_method?: string;
   expense_date: string;
   created_at: string;
   note?: string;
@@ -32,7 +33,7 @@ interface Expense {
   category_color?: string;
   category_icon?: string;
   currency?: string;
-  amount_in_base?: number;
+  amount_in_base?: number | string;
   splits: {
     id: number;
     user_id: number;
@@ -54,6 +55,10 @@ interface Balance {
   balance: number;
 }
 
+interface CurrencyBalance extends Balance {
+  currency: string;
+}
+
 interface Debt {
   fromUser: number;
   fromUserName: string;
@@ -62,459 +67,641 @@ interface Debt {
   amount: number;
 }
 
+interface Group {
+  id: number;
+  name: string;
+  description?: string;
+  created_by: number;
+  base_currency?: string;
+  multi_currency?: boolean;
+}
+
+type TransactionFilter = 'all' | 'expense' | 'payment';
+const PAGE_SIZE = 10;
+
+const transactionKey = (transaction: Transaction) =>
+  `${transaction.type === 'payment' ? 'payment' : 'expense'}-${transaction.id}`;
+
+const getErrorMessage = (error: unknown, fallback: string) =>
+  error instanceof ApiError && error.status < 500 ? error.message : fallback;
+
+function BalanceLabel({ balance, currency }: { balance: number; currency: string }) {
+  return (
+    <span className={`font-semibold text-sm text-right ${
+      balance > 0 ? 'text-emerald-700' : balance < 0 ? 'text-red-700' : 'text-slate-500'
+    }`}>
+      {balance > 0 ? 'is owed ' : balance < 0 ? 'owes ' : 'Settled up'}
+      {balance !== 0 && formatCurrencyByCode(Math.abs(balance), currency)}
+    </span>
+  );
+}
+
 export default function GroupDetail() {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const { user } = useAuth();
 
-  const [group, setGroup] = useState<any>(null);
+  const [group, setGroup] = useState<Group | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
-  const [expenses, setExpenses] = useState<Expense[]>([]);
+  const [transactions, setTransactions] = useState<Transaction[]>([]);
   const [balances, setBalances] = useState<Balance[]>([]);
-  const [perCurrencyBalances, setPerCurrencyBalances] = useState<any[]>([]);
+  const [perCurrencyBalances, setPerCurrencyBalances] = useState<CurrencyBalance[]>([]);
   const [debts, setDebts] = useState<Debt[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [showAddMember, setShowAddMember] = useState(false);
-  const [deletingId, setDeletingId] = useState<number | null>(null);
   const [activityLogs, setActivityLogs] = useState<any[]>([]);
-  const [baseCurrency, setBaseCurrency] = useState('SGD');
-  const [isMultiCurrency, setIsMultiCurrency] = useState(false);
+  const [activityError, setActivityError] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<{ message: string; notFound: boolean } | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [showAddMember, setShowAddMember] = useState(false);
+  const [deletingKeys, setDeletingKeys] = useState<Set<string>>(new Set());
+  const [savingSettings, setSavingSettings] = useState(false);
+  const [deletingGroup, setDeletingGroup] = useState(false);
+  const [search, setSearch] = useState('');
+  const [filter, setFilter] = useState<TransactionFilter>('all');
+  const [sort, setSort] = useState<'newest' | 'oldest'>('newest');
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
 
-  const groupId = parseInt(id || '0');
+  const groupId = Number(id);
   const userId = user?.id;
+  const baseCurrency = group?.base_currency || 'SGD';
+  const isMultiCurrency = Boolean(group?.multi_currency);
+  const loadVersion = useRef(0);
 
-  // Real-time updates via WebSocket
-  const token = typeof window !== 'undefined' ? localStorage.getItem('token') : undefined;
-  useGroupRealtime(groupId, token || undefined, useCallback((event) => {
-    // Any real-time event → refetch data
-    if (!groupId) return;
-    Promise.all([api.getGroup(groupId), api.getExpenses(groupId)])
-      .then(([groupData, expenseData]) => {
-        setGroup(groupData.group);
-        setMembers(groupData.members);
-        setBalances(groupData.balances);
-        setDebts(groupData.debts);
-        setExpenses(expenseData.expenses);
+  const loadData = useCallback(async () => {
+    const version = ++loadVersion.current;
+    if (!Number.isInteger(groupId) || groupId <= 0) {
+      setLoadError({ message: 'This group link is invalid.', notFound: true });
+      setLoading(false);
+      return;
+    }
+
+    setLoadError(null);
+    const activityRequest = api.getActivityLogs(groupId)
+      .then((data) => {
+        if (version !== loadVersion.current) return;
+        setActivityLogs(data.activityLogs);
+        setActivityError(false);
       })
-      .catch(console.error);
-    api.getActivityLogs(groupId).then(data => setActivityLogs(data.activityLogs)).catch(console.error);
-  }, [groupId]));
+      .catch(() => {
+        if (version === loadVersion.current) setActivityError(true);
+      });
 
-  const loadData = useCallback(() => {
-    if (!groupId) return;
-
-    Promise.all([api.getGroup(groupId), api.getExpenses(groupId)])
-      .then(([groupData, expenseData]) => {
-        setGroup(groupData.group);
-        setMembers(groupData.members);
-        setBalances(groupData.balances);
-        setPerCurrencyBalances(groupData.perCurrencyBalances || []);
-        setDebts(groupData.debts);
-        setExpenses(expenseData.expenses);
-        setBaseCurrency(groupData.group.base_currency || 'SGD');
-        setIsMultiCurrency(groupData.group.multi_currency || false);
-      })
-      .catch(console.error)
-      .finally(() => setLoading(false));
-    api.getActivityLogs(groupId).then(data => setActivityLogs(data.activityLogs)).catch(console.error);
+    try {
+      const [groupData, expenseData] = await Promise.all([api.getGroup(groupId), api.getExpenses(groupId)]);
+      if (version !== loadVersion.current) return;
+      setGroup(groupData.group);
+      setMembers(groupData.members);
+      setBalances(groupData.balances);
+      setPerCurrencyBalances(groupData.perCurrencyBalances || []);
+      setDebts(groupData.debts);
+      setTransactions(expenseData.expenses);
+    } catch (error) {
+      if (version !== loadVersion.current) return;
+      const notFound = error instanceof ApiError && error.status === 404;
+      setLoadError({
+        notFound,
+        message: getErrorMessage(error, 'Please check your connection and try again.'),
+      });
+    } finally {
+      if (version === loadVersion.current) setLoading(false);
+    }
+    await activityRequest;
   }, [groupId]);
 
+  const token = typeof window !== 'undefined' ? localStorage.getItem('token') : undefined;
+  useGroupRealtime(groupId, token || undefined, loadData);
+
   useEffect(() => {
-    loadData();
+    setLoading(true);
+    setGroup(null);
+    setActivityLogs([]);
+    setActivityError(false);
+    setSearch('');
+    setFilter('all');
+    setSort('newest');
+    setVisibleCount(PAGE_SIZE);
+    setActionError(null);
+    void loadData();
+    return () => { ++loadVersion.current; };
   }, [loadData]);
 
-  const handleDeleteExpense = async (expenseId: number) => {
-    if (!window.confirm('Delete this expense? This cannot be undone.')) return;
-    setDeletingId(expenseId);
-    try {
-      await api.deleteExpense(expenseId);
-      loadData();
-    } catch (err) {
-      console.error('Delete expense error:', err);
-      alert('Failed to delete expense.');
-    } finally {
-      setDeletingId(null);
-    }
+  const counts = useMemo(() => {
+    const paymentCount = transactions.filter((transaction) => transaction.type === 'payment').length;
+    return { paymentCount, expenseCount: transactions.length - paymentCount };
+  }, [transactions]);
+
+  const filteredTransactions = useMemo(() => {
+    const query = search.trim().toLocaleLowerCase();
+    return transactions
+      .filter((transaction) => {
+        const transactionType = transaction.type === 'payment' ? 'payment' : 'expense';
+        if (filter !== 'all' && filter !== transactionType) return false;
+        if (!query) return true;
+        const fields = [
+          transaction.description,
+          transaction.paid_by_name,
+          transaction.category_name,
+          transaction.note,
+          transaction.currency || baseCurrency,
+          ...transaction.splits.map((split) => split.name),
+        ];
+        return fields.some((field) => field?.toLocaleLowerCase().includes(query));
+      })
+      .sort((a, b) => {
+        const difference = new Date(b.expense_date || b.created_at).getTime() -
+          new Date(a.expense_date || a.created_at).getTime();
+        const createdDifference = new Date(b.created_at).getTime() - new Date(a.created_at).getTime();
+        return (difference || createdDifference) * (sort === 'newest' ? 1 : -1);
+      });
+  }, [transactions, filter, search, sort, baseCurrency]);
+
+  const clearFilters = () => {
+    setSearch('');
+    setFilter('all');
+    setSort('newest');
+    setVisibleCount(PAGE_SIZE);
   };
 
-  const handleDeletePayment = async (paymentId: number) => {
-    if (!window.confirm('Delete this settlement? This cannot be undone.')) return;
-    setDeletingId(paymentId);
+  const handleDeleteTransaction = async (transaction: Transaction) => {
+    const isPayment = transaction.type === 'payment';
+    const key = transactionKey(transaction);
+    const label = isPayment ? 'settlement' : 'expense';
+    if (!window.confirm(`Delete this ${label}? This cannot be undone.`)) return;
+    setActionError(null);
+    setDeletingKeys((previous) => new Set(previous).add(key));
     try {
-      await api.deletePayment(paymentId);
-      loadData();
-    } catch (err) {
-      console.error('Delete payment error:', err);
-      alert('Failed to delete settlement.');
+      if (isPayment) await api.deletePayment(transaction.id);
+      else await api.deleteExpense(transaction.id);
+      await loadData();
+    } catch (error) {
+      setActionError(getErrorMessage(error, `Could not delete this ${label}. Please try again.`));
     } finally {
-      setDeletingId(null);
+      setDeletingKeys((previous) => {
+        const next = new Set(previous);
+        next.delete(key);
+        return next;
+      });
     }
   };
 
   const handleDeleteGroup = async () => {
     if (!window.confirm(`Delete "${group?.name}" and all its data? This cannot be undone.`)) return;
+    setDeletingGroup(true);
+    setActionError(null);
     try {
       await api.deleteGroup(groupId);
       navigate('/dashboard');
-    } catch (err) {
-      console.error('Delete group error:', err);
-      alert('Failed to delete group. Only the group creator can delete it.');
+    } catch (error) {
+      setActionError(getErrorMessage(error, 'Could not delete this group. Please try again.'));
+      setDeletingGroup(false);
+    }
+  };
+
+  const updateSettings = async (settings: { baseCurrency?: string; multiCurrency?: boolean }) => {
+    setSavingSettings(true);
+    setActionError(null);
+    try {
+      await api.updateGroup(groupId, settings);
+      await loadData();
+    } catch (error) {
+      setActionError(getErrorMessage(error, 'Could not save group settings. Please try again.'));
+    } finally {
+      setSavingSettings(false);
     }
   };
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-gray-50">
+      <div className="min-h-screen bg-slate-50">
         <Navbar />
-        <LoadingSpinner className="min-h-[60vh]" />
+        <div role="status" aria-label="Loading group"><LoadingSpinner className="min-h-[60vh]" /></div>
       </div>
     );
   }
 
   if (!group) {
     return (
-      <div className="min-h-screen bg-gray-50">
+      <div className="min-h-screen bg-slate-50">
         <Navbar />
-        <EmptyState title="Group not found" />
+        <main className="max-w-lg mx-auto p-4">
+          <EmptyState
+            title={loadError?.notFound ? 'Group not found' : 'Could not load group'}
+            description={loadError?.message}
+            action={
+              <div className="flex justify-center flex-wrap gap-2">
+                <Button variant="outline" onClick={() => navigate('/dashboard')}>Back to groups</Button>
+                {!loadError?.notFound && (
+                  <Button onClick={() => { setLoading(true); void loadData(); }}>Try again</Button>
+                )}
+              </div>
+            }
+          />
+        </main>
       </div>
     );
   }
 
-  return (
-    <div className="min-h-screen bg-gray-50">
-      <Navbar />
-      <main className="max-w-4xl mx-auto px-3 sm:px-4 py-4 sm:py-6">
-        {/* Header */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-6">
-          <div>
-            <h2 className="text-xl sm:text-2xl font-bold">{group.name}</h2>
-            <p className="text-xs sm:text-sm text-gray-500">
-              {members.length} member{members.length !== 1 ? 's' : ''}
-              {' · '}{getCurrencySymbol(baseCurrency)} {baseCurrency}
-              {isMultiCurrency && ' · Multi-currency'}
-              {group.description && ` · ${group.description}`}
-            </p>
-          </div>
-          <div className="action-row">
-            <Button onClick={() => navigate(`/groups/${groupId}/expenses/new`)}>
-              Add Expense
-            </Button>
-            <Button variant="outline" onClick={() => navigate(`/groups/${groupId}/settle-up`)}>
-              Settle Up
-            </Button>
-            <Button variant="outline" onClick={() => setShowAddMember(true)}>
-              Add Member
-            </Button>
-          </div>
-        </div>
+  const yourBalance = balances.find((balance) => balance.userId === userId)?.balance;
+  const ownBalanceLabel = yourBalance === undefined
+    ? 'Balance unavailable'
+    : yourBalance > 0 ? 'You are owed' : yourBalance < 0 ? 'You owe' : 'You are settled up';
+  const filtersActive = search.trim() !== '' || filter !== 'all' || sort !== 'newest';
+  const hasForeignTransactions = transactions.some((transaction) => transaction.currency && transaction.currency !== baseCurrency);
 
-        {/* Balances */}
-        <CollapsibleCard title="Balances" storageKey="balances" defaultOpen={true}>
-          {isMultiCurrency && perCurrencyBalances.length > 0 ? (
-            (() => {
-              // Group per-currency balances by user
-              const userCurrencyMap = new Map<number, { name: string; balances: { currency: string; balance: number }[] }>();
-              for (const pcb of perCurrencyBalances) {
-                if (!userCurrencyMap.has(pcb.userId)) {
-                  userCurrencyMap.set(pcb.userId, { name: pcb.name, balances: [] });
-                }
-                userCurrencyMap.get(pcb.userId)!.balances.push({ currency: pcb.currency, balance: pcb.balance });
-              }
-              return (
-                <div className="space-y-3">
-                  {Array.from(userCurrencyMap.values()).map(({ name, balances }) => (
-                    <div key={name} className="text-sm">
-                      <span className="font-medium">{name}</span>
-                      <div className="flex flex-wrap gap-2 mt-1">
-                        {balances.filter(b => b.balance !== 0).map(b => (
-                          <span
-                            key={b.currency}
-                            className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium ${
-                              b.balance > 0
-                                ? 'bg-green-100 text-green-700'
-                                : 'bg-red-100 text-red-700'
-                            }`}
-                          >
-                            {b.balance > 0 ? 'is owed ' : 'owes '}
-                            {formatCurrencyByCode(Math.abs(b.balance), b.currency)}
-                            {' '}{b.currency}
-                          </span>
-                        ))}
-                        {balances.filter(b => b.balance !== 0).length === 0 && (
-                          <span className="text-xs text-gray-400">settled up</span>
-                        )}
-                      </div>
+  return (
+    <div className="min-h-screen bg-slate-50">
+      <Navbar />
+      <main className="max-w-5xl mx-auto px-3 sm:px-6 py-4 sm:py-6">
+        <Link to="/dashboard" className="inline-flex text-sm items-center gap-1.5 text-slate-600 hover:text-slate-900 mb-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded">
+          <ArrowLeft size={16} aria-hidden="true" /> All groups
+        </Link>
+
+        <header className="flex flex-col lg:flex-row lg:items-start justify-between gap-4 mb-5">
+          <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-2 mb-1">
+              <h1 className="text-2xl sm:text-3xl font-bold tracking-tight break-words min-w-0">{group.name}</h1>
+              <span className="rounded-full bg-white border border-slate-200 px-2.5 py-1 text-xs font-semibold text-slate-600">
+                {baseCurrency}{isMultiCurrency && ' · Multi-currency'}
+              </span>
+            </div>
+            <p className="text-sm text-slate-500">
+              {members.length} member{members.length !== 1 ? 's' : ''}
+            </p>
+            {group.description && <p className="mt-1 text-sm text-slate-600 break-words">{group.description}</p>}
+          </div>
+          <div className="grid grid-cols-2 sm:flex shrink-0 gap-2">
+            <Button className="col-span-2 h-11 gap-1.5" onClick={() => navigate(`/groups/${groupId}/expenses/new`)}>
+              <Plus size={18} aria-hidden="true" /> Add Expense
+            </Button>
+            <Button className="h-11 gap-1.5" variant="outline" onClick={() => navigate(`/groups/${groupId}/settle-up`)}>
+              <ArrowLeftRight size={16} aria-hidden="true" /> Settle Up
+            </Button>
+            <Button className="h-11 gap-1.5" variant="outline" onClick={() => setShowAddMember(true)}>
+              <UserPlus size={16} aria-hidden="true" /> Add Member
+            </Button>
+          </div>
+        </header>
+
+        {loadError && (
+          <div role="alert" className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 flex flex-wrap gap-2 items-center justify-between text-sm text-amber-900">
+            <span>Could not refresh group. The information below may be out of date.</span>
+            <Button size="sm" variant="outline" onClick={loadData}>Try again</Button>
+          </div>
+        )}
+        {actionError && (
+          <div role="alert" className="fixed bottom-4 left-4 right-4 z-30 max-w-lg mx-auto flex items-center justify-between gap-3 rounded-lg border border-red-200 bg-red-50 p-3 shadow-lg text-sm text-red-800">
+            <span>{actionError}</span>
+            <Button variant="outline" size="sm" onClick={() => setActionError(null)}>Dismiss</Button>
+          </div>
+        )}
+
+        <Card className="mb-6 overflow-hidden">
+          <div className="grid sm:grid-cols-3">
+            <div className="sm:col-span-2 p-4 sm:p-6 flex gap-3.5 items-start">
+              <div className="rounded-xl bg-slate-100 p-3 text-slate-700 shrink-0">
+                <Wallet size={22} aria-hidden="true" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-sm font-medium text-slate-600">Your balance</p>
+                <p className={`mt-1 text-3xl font-bold tracking-tight break-words ${
+                  (yourBalance ?? 0) > 0 ? 'text-emerald-700' : (yourBalance ?? 0) < 0 ? 'text-red-700' : 'text-slate-900'
+                }`}>
+                  {yourBalance === undefined ? '—' : formatCurrencyByCode(Math.abs(yourBalance), baseCurrency)}
+                </p>
+                <p className="text-sm font-medium mt-1 text-slate-600">{ownBalanceLabel}</p>
+                {(isMultiCurrency || hasForeignTransactions) && <p className="mt-1 text-xs text-slate-500">Net balance converted to {baseCurrency}</p>}
+              </div>
+            </div>
+            <div className="border-t sm:border-t-0 sm:border-l border-slate-100 p-4 sm:p-6 grid grid-cols-2 gap-3 items-center text-sm">
+              <div>
+                <p className="text-2xl font-semibold text-slate-900">{counts.expenseCount}</p>
+                <p className="text-slate-500">Expenses</p>
+              </div>
+              <div>
+                <p className="text-2xl font-semibold text-slate-900">{counts.paymentCount}</p>
+                <p className="text-slate-500">Settlements</p>
+              </div>
+            </div>
+          </div>
+        </Card>
+
+        <div className="grid lg:grid-cols-[minmax(0,1.65fr)_minmax(0,1fr)] gap-6 items-start">
+          {/* Put the main day-to-day task before charts and settings, especially on mobile. */}
+          <Card className="min-w-0">
+            <CardHeader className="p-4 sm:p-5 pb-3 sm:pb-3">
+              <CardTitle className="text-lg">Transaction History</CardTitle>
+              <p className="text-sm text-slate-500">Find expenses and settlements by description, person or category.</p>
+            </CardHeader>
+            <CardContent className="p-4 sm:p-5 pt-0 sm:pt-0">
+              {transactions.length === 0 ? (
+                <EmptyState
+                  title="No transactions yet"
+                  description="Add your first expense to start tracking!"
+                  action={<Button onClick={() => navigate(`/groups/${groupId}/expenses/new`)}>Add Expense</Button>}
+                />
+              ) : (
+                <>
+                  <div className="relative mb-3">
+                    <Search size={18} aria-hidden="true" className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" />
+                    <Input
+                      type="search"
+                      aria-label="Search transactions"
+                      placeholder="Search transactions..."
+                      value={search}
+                      onChange={(event) => { setSearch(event.target.value); setVisibleCount(PAGE_SIZE); }}
+                      className="pl-10 h-11"
+                    />
+                  </div>
+                  <div className="flex flex-wrap gap-2 items-center justify-between mb-3">
+                    <div role="group" aria-label="Transaction type" className="inline-flex bg-slate-100 p-1 gap-0.5 rounded-lg">
+                      {([
+                        ['all', 'All'],
+                        ['expense', 'Expenses'],
+                        ['payment', 'Settlements'],
+                      ] as const).map(([value, label]) => (
+                        <button
+                          key={value}
+                          type="button"
+                          aria-pressed={filter === value}
+                          onClick={() => { setFilter(value); setVisibleCount(PAGE_SIZE); }}
+                          className={`rounded-md py-2 px-2.5 text-xs sm:text-sm font-medium focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${
+                            filter === value
+                              ? 'bg-white shadow-sm text-slate-900'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    <select
+                      aria-label="Sort transactions"
+                      value={sort}
+                      onChange={(event) => {
+                        setSort(event.target.value as 'newest' | 'oldest');
+                        setVisibleCount(PAGE_SIZE);
+                      }}
+                      className="text-sm rounded-md border bg-white px-2.5 h-10 text-slate-600"
+                    >
+                      <option value="newest">Newest first</option>
+                      <option value="oldest">Oldest first</option>
+                    </select>
+                  </div>
+                  <div className="flex items-center justify-between gap-2 mb-3 text-xs text-slate-500">
+                    <p aria-live="polite">
+                      {filteredTransactions.length < transactions.length
+                        ? `${filteredTransactions.length} of ${transactions.length} transactions match`
+                        : `Showing ${Math.min(visibleCount, transactions.length)} of ${transactions.length} transactions`}
+                    </p>
+                    {filtersActive && filteredTransactions.length > 0 && (
+                      <button type="button" onClick={clearFilters} className="font-medium text-slate-700 underline underline-offset-2 py-1">Clear filters</button>
+                    )}
+                  </div>
+                  {filteredTransactions.length === 0 ? (
+                    <EmptyState
+                      title="No matching transactions"
+                      description="Try another search or clear the filters."
+                      action={<Button variant="outline" onClick={clearFilters}>Clear filters</Button>}
+                    />
+                  ) : (
+                    <div className="space-y-2.5">
+                      {filteredTransactions.slice(0, visibleCount).map((transaction) => {
+                        const key = transactionKey(transaction);
+                        const payment = transaction.type === 'payment';
+                        const currency = transaction.currency || baseCurrency;
+                        const deleting = deletingKeys.has(key);
+                        return (
+                          <article key={key} className={`rounded-lg border p-3 sm:p-4 ${payment ? 'border-emerald-200 bg-emerald-50/60' : 'bg-white border-slate-200'}`}>
+                            <div className="flex justify-between items-start gap-3">
+                              <div className="flex-1 min-w-0 space-y-1">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  {payment && <span className="text-xs font-semibold bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded-full">Settlement</span>}
+                                  <h4 className="font-semibold text-sm sm:text-base break-words min-w-0">{transaction.description}</h4>
+                                </div>
+                                {!payment && (
+                                  <div className="flex items-center gap-1.5 flex-wrap text-xs">
+                                    <span className="text-slate-500">Paid by {transaction.paid_by_name}</span>
+                                    {transaction.category_name && (
+                                      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">
+                                        {transaction.category_icon && <span aria-hidden="true">{transaction.category_icon}</span>}
+                                        {transaction.category_name}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+                                <p className="text-xs text-slate-500">{formatDate(transaction.expense_date || transaction.created_at)}</p>
+                                {transaction.note && <p className="text-sm text-slate-600 break-words">{transaction.note}</p>}
+                              </div>
+                              <div className="text-right shrink-0 max-w-[45%]">
+                                <span className={`block font-bold text-base sm:text-lg break-words ${payment ? 'text-emerald-800' : 'text-slate-900'}`}>
+                                  {formatCurrencyByCode(transaction.amount, currency)}
+                                </span>
+                                {currency !== baseCurrency && transaction.amount_in_base != null && Number.isFinite(Number(transaction.amount_in_base)) && (
+                                  <span className="block text-xs text-slate-500 break-words">≈ {formatCurrencyByCode(Number(transaction.amount_in_base), baseCurrency)}</span>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex flex-wrap items-end justify-between gap-2 mt-2">
+                              <div className="flex flex-1 min-w-0 flex-wrap gap-1">
+                                {!payment && transaction.splits.map((split) => (
+                                  <span key={split.id} className="px-2 py-1 rounded text-xs bg-slate-100 text-slate-700 break-words min-w-0">
+                                    {split.name}: {formatCurrencyByCode(split.amount, currency)}
+                                  </span>
+                                ))}
+                              </div>
+                              <div className="flex gap-1 ml-auto">
+                                <button
+                                  type="button"
+                                  disabled={deleting}
+                                  onClick={() => navigate(`/groups/${groupId}/${payment ? 'payments' : 'expenses'}/${transaction.id}/edit`)}
+                                  className="h-10 w-10 flex items-center justify-center text-slate-600 hover:text-blue-700 hover:bg-blue-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-md disabled:opacity-50"
+                                  title={payment ? 'Edit settlement' : 'Edit expense'}
+                                  aria-label={payment ? 'Edit settlement' : 'Edit expense'}
+                                >
+                                  <Pencil size={16} aria-hidden="true" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteTransaction(transaction)}
+                                  disabled={deleting}
+                                  className="h-10 w-10 flex items-center justify-center text-slate-600 hover:text-red-700 hover:bg-red-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-md disabled:opacity-50"
+                                  title={payment ? 'Delete settlement' : 'Delete expense'}
+                                  aria-label={payment ? 'Delete settlement' : 'Delete expense'}
+                                >
+                                  {deleting ? <span className="text-xs">...</span> : <Trash2 size={16} aria-hidden="true" />}
+                                </button>
+                              </div>
+                            </div>
+                          </article>
+                        );
+                      })}
+                      {visibleCount < filteredTransactions.length && (
+                        <Button variant="outline" className="w-full mt-2" onClick={() => setVisibleCount((count) => count + PAGE_SIZE)}>
+                          Show more transactions ({filteredTransactions.length - visibleCount} remaining)
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                </>
+              )}
+            </CardContent>
+          </Card>
+
+          <aside className="min-w-0 space-y-4">
+            <CollapsibleCard title={`Balances · ${baseCurrency}`} storageKey="balances" defaultOpen className="!mb-0">
+              {balances.length === 0 ? (
+                <p className="text-sm text-slate-500">No balances to show.</p>
+              ) : (
+                <div className="divide-y divide-slate-100">
+                  {balances.map((balance) => (
+                    <div key={balance.userId} className="flex justify-between items-start gap-3 py-2.5">
+                      <span className="text-sm min-w-0 break-words">
+                        {balance.name}
+                        {balance.userId === userId && <span className="ml-1 text-xs font-medium text-slate-500">(you)</span>}
+                      </span>
+                      <BalanceLabel balance={balance.balance} currency={baseCurrency} />
                     </div>
                   ))}
                 </div>
-              );
-            })()
-          ) : (
-            <div className="space-y-2">
-              {balances.map((b) => (
-                <div key={b.userId} className="flex justify-between items-center">
-                  <span className="text-sm">{b.name}</span>
-                  <span
-                    className={`font-medium text-sm ${
-                      b.balance > 0
-                        ? 'text-green-600'
-                        : b.balance < 0
-                          ? 'text-red-600'
-                          : 'text-gray-500'
-                    }`}
-                  >
-                    {b.balance > 0 ? 'is owed ' : b.balance < 0 ? 'owes ' : 'settled up'}
-                    {b.balance !== 0 && formatCurrency(Math.abs(b.balance))}
-                  </span>
-                </div>
-              ))}
-            </div>
-          )}
-        </CollapsibleCard>
-
-        {/* Spending Breakdown */}
-        {expenses.filter(e => e.type !== 'payment').length > 0 && (
-          <CollapsibleCard title="Spending Breakdown" storageKey="spending_breakdown" defaultOpen={true}>
-            <SpendingBreakdown expenses={expenses} members={members} />
-          </CollapsibleCard>
-        )}
-
-        {/* Simplified debts */}
-        {debts.length > 0 && (
-          <CollapsibleCard title="Who Owes Whom" storageKey="debts" defaultOpen={true}>
-            <p className="text-sm font-medium text-blue-800 mb-2">Simplified debts:</p>
-            <div className="space-y-1">
-              {debts.map((d, i) => (
-                <p key={i} className="text-sm text-blue-700">
-                  {d.fromUserName} owes <strong>{formatCurrency(d.amount)}</strong> to{' '}
-                  {d.toUserName}
-                </p>
-              ))}
-            </div>
-          </CollapsibleCard>
-        )}
-
-        {/* Members */}
-        <CollapsibleCard title="Members" storageKey="members" defaultOpen={true}>
-          <div className="flex flex-wrap gap-2">
-            {members.map((m) => (
-              <span
-                key={m.id}
-                className="inline-flex items-center px-3 py-1 rounded-full bg-gray-100 text-sm"
-              >
-                {m.name}
-              </span>
-            ))}
-          </div>
-        </CollapsibleCard>
-
-        {/* Group Settings */}
-        <CollapsibleCard title="Group Settings" storageKey="group_settings" defaultOpen={false}>
-          <div className="space-y-4">
-            <div className="space-y-2">
-              <label className="text-sm font-medium">Base Currency</label>
-              <select
-                className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
-                value={baseCurrency}
-                onChange={async (e) => {
-                  const newCurrency = e.target.value;
-                  try {
-                    await api.updateGroup(groupId, { baseCurrency: newCurrency });
-                    setBaseCurrency(newCurrency);
-                    setGroup((prev: any) => ({ ...prev, base_currency: newCurrency }));
-                  } catch (err) {
-                    console.error('Failed to update base currency:', err);
-                  }
-                }}
-              >
-                {SUPPORTED_CURRENCIES.map((c) => (
-                  <option key={c.code} value={c.code}>
-                    {c.code} — {c.name} ({c.symbol})
-                  </option>
-                ))}
-              </select>
-              <p className="text-xs text-gray-400">New expenses will use this as the default currency</p>
-            </div>
-
-            <div className="flex items-center gap-3">
-              <button
-                type="button"
-                role="switch"
-                aria-checked={isMultiCurrency}
-                onClick={async () => {
-                  const newValue = !isMultiCurrency;
-                  try {
-                    await api.updateGroup(groupId, { multiCurrency: newValue });
-                    setIsMultiCurrency(newValue);
-                    setGroup((prev: any) => ({ ...prev, multi_currency: newValue }));
-                  } catch (err) {
-                    console.error('Failed to update multi-currency:', err);
-                  }
-                }}
-                className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
-                  isMultiCurrency ? 'bg-blue-600' : 'bg-gray-200'
-                }`}
-              >
-                <span
-                  className={`pointer-events-none inline-block h-4 w-4 rounded-full bg-white shadow transform ring-0 transition-transform ${
-                    isMultiCurrency ? 'translate-x-4' : 'translate-x-0'
-                  }`}
-                />
-              </button>
-              <label className="text-sm font-medium">
-                Multi-currency expenses
-              </label>
-            </div>
-            <p className="text-xs text-gray-400">Allow expenses in currencies other than the base</p>
-          </div>
-        </CollapsibleCard>
-
-        {/* Expenses & Settlements */}
-        <Card className="mb-6">
-          <CardHeader>
-            <CardTitle className="text-lg">Transaction History</CardTitle>
-          </CardHeader>
-          <CardContent className="pt-0">
-            {expenses.length === 0 ? (
-              <EmptyState
-                title="No transactions yet"
-                description="Add your first expense to start tracking!"
-                action={
-                  <Button onClick={() => navigate(`/groups/${groupId}/expenses/new`)}>
-                    Add Expense
-                  </Button>
-                }
-              />
-            ) : (
-              <div className="space-y-3">
-                {expenses.map((expense) => (
-                  <div
-                    key={`${expense.type || 'expense'}-${expense.id}`}
-                    className={`border rounded-lg p-3 transition-colors ${
-                      expense.type === 'payment'
-                        ? 'bg-green-50 border-green-200 hover:bg-green-100'
-                        : 'hover:bg-gray-50'
-                    }`}
-                  >
-                    {expense.type === 'payment' ? (
-                      <div className="flex items-start gap-2">
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="text-xs font-medium text-green-700 bg-green-100 px-1.5 py-0.5 rounded whitespace-nowrap">
-                              Settlement
-                            </span>
-                            <p className="font-medium break-words">{expense.description}</p>
-                          </div>
-                          {expense.note && (
-                            <p className="text-sm text-gray-500 break-words">{expense.note}</p>
-                          )}
-                          <p className="text-sm text-gray-400">{formatDateTime(expense.created_at)}</p>
-                        </div>
-                        <div className="flex items-center gap-1 shrink-0">
-                          <span className="font-bold text-lg text-green-700 whitespace-nowrap">
-                            {isMultiCurrency && expense.currency
-                              ? formatCurrencyByCode(expense.amount, expense.currency)
-                              : formatCurrency(expense.amount)}
-                          </span>
-                          <button
-                            onClick={() => navigate(`/groups/${groupId}/payments/${expense.id}/edit`)}
-                            className="p-1 text-gray-400 hover:text-blue-600 rounded hover:bg-blue-50 transition-colors"
-                            title="Edit settlement"
-                          >
-                            <Pencil size={14} />
-                          </button>
-                          <button
-                            onClick={() => handleDeletePayment(expense.id)}
-                            disabled={deletingId === expense.id}
-                            className="p-1 text-gray-400 hover:text-red-600 rounded hover:bg-red-50 transition-colors"
-                            title="Delete settlement"
-                          >
-                            {deletingId === expense.id ? <span className="text-xs">...</span> : <Trash2 size={14} />}
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="flex items-start gap-2">
-                        <div className="flex-1">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <p className="font-medium">{expense.description}</p>
-                            {expense.category_name && (
-                              <span
-                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs font-medium border"
-                                style={{
-                                  color: expense.category_color || '#6B7280',
-                                  borderColor: expense.category_color || '#6B7280',
-                                  backgroundColor: `${expense.category_color || '#6B7280'}15`,
-                                }}
-                              >
-                                {expense.category_icon && <span>{expense.category_icon}</span>}
-                                {expense.category_name}
+              )}
+              {isMultiCurrency && perCurrencyBalances.some((balance) => balance.balance !== 0) && (
+                <div className="mt-3 pt-3 border-t border-slate-100">
+                  <p className="font-medium text-xs text-slate-700">Net movements by currency</p>
+                  <p className="text-xs text-slate-500 mb-2">These are not separate debts; use the converted balances above to settle.</p>
+                  <div className="space-y-2">
+                    {members.map((member) => {
+                      const nativeBalances = perCurrencyBalances.filter((balance) => balance.userId === member.id && balance.balance !== 0);
+                      if (nativeBalances.length === 0) return null;
+                      return (
+                        <div key={member.id} className="text-xs">
+                          <span className="font-medium">{member.name}</span>
+                          <div className="flex flex-wrap gap-1 mt-1">
+                            {nativeBalances.map((balance) => (
+                              <span key={balance.currency} className="rounded bg-slate-100 px-2 py-1 text-slate-700">
+                                {balance.balance > 0 ? '+' : '−'}{formatCurrencyByCode(Math.abs(balance.balance), balance.currency)} {balance.currency}
                               </span>
-                            )}
+                            ))}
                           </div>
-                          <p className="text-sm text-gray-500">
-                            Paid by {expense.paid_by_name} · {formatDate(expense.expense_date)}
-                          </p>
                         </div>
-                        <div className="flex items-center gap-1 shrink-0">
-                          <span className="font-bold text-lg whitespace-nowrap">
-                            {isMultiCurrency && expense.currency
-                              ? formatCurrencyByCode(expense.amount, expense.currency)
-                              : formatCurrency(expense.amount)}
-                          </span>
-                          <button
-                            onClick={() => navigate(`/groups/${groupId}/expenses/${expense.id}/edit`)}
-                            className="p-1 text-gray-400 hover:text-blue-600 rounded hover:bg-blue-50 transition-colors"
-                            title="Edit expense"
-                          >
-                            <Pencil size={14} />
-                          </button>
-                          <button
-                            onClick={() => handleDeleteExpense(expense.id)}
-                            disabled={deletingId === expense.id}
-                            className="p-1 text-gray-400 hover:text-red-600 rounded hover:bg-red-50 transition-colors"
-                            title="Delete expense"
-                          >
-                            {deletingId === expense.id ? <span className="text-xs">...</span> : <Trash2 size={14} />}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-                    {expense.type !== 'payment' && (
-                      <div className="mt-2 flex flex-wrap gap-1">
-                        {expense.splits.map((split) => (
-                          <span
-                            key={split.id}
-                            className="inline-flex items-center px-2 py-0.5 rounded text-xs bg-gray-100"
-                          >
-                            {split.name}: {formatCurrency(split.amount)}
-                          </span>
-                        ))}
-                      </div>
-                    )}
+                      );
+                    })}
                   </div>
+                </div>
+              )}
+            </CollapsibleCard>
+
+            <CollapsibleCard title="Who Owes Whom" storageKey="debts" defaultOpen className="!mb-0">
+              {debts.length === 0 ? (
+                <p className="text-sm text-emerald-700 font-medium">No outstanding debts. You're all settled!</p>
+              ) : (
+                <>
+                  <p className="text-xs text-slate-500 mb-3">Simplified payments in {baseCurrency} to settle the group.</p>
+                  <div className="space-y-2.5">
+                    {debts.map((debt) => (
+                      <div key={`${debt.fromUser}-${debt.toUser}`} className="rounded-md bg-slate-50 p-2.5 text-sm break-words">
+                        {debt.fromUserName} owes <strong>{formatCurrencyByCode(debt.amount, baseCurrency)}</strong> to {debt.toUserName}
+                      </div>
+                    ))}
+                  </div>
+                  <Button variant="outline" className="w-full mt-3" onClick={() => navigate(`/groups/${groupId}/settle-up`)}>Record a payment</Button>
+                </>
+              )}
+            </CollapsibleCard>
+
+            <CollapsibleCard title="Members" storageKey="members" defaultOpen className="!mb-0">
+              <div className="flex flex-wrap gap-2">
+                {members.map((member) => (
+                  <span key={member.id} className="inline-flex items-center px-2.5 py-1 rounded-full bg-slate-100 text-sm break-words min-w-0">
+                    {member.name}{member.id === userId && ' (you)'}
+                  </span>
                 ))}
               </div>
-            )}
-          </CardContent>
-        </Card>
+            </CollapsibleCard>
 
-        <ActivityFeed logs={activityLogs} groupId={groupId} />
+            <CollapsibleCard title="Group Settings" storageKey="group_settings" defaultOpen={false} className="!mb-0">
+              <div className="space-y-5">
+                <div className="space-y-2">
+                  <label htmlFor="base-currency" className="text-sm font-medium">Base Currency</label>
+                  <select
+                    id="base-currency"
+                    className="flex h-11 w-full rounded-md border border-input bg-background px-3 py-2 text-sm disabled:bg-slate-50 disabled:text-slate-500"
+                    value={baseCurrency}
+                    disabled={savingSettings || transactions.length > 0}
+                    onChange={(event) => updateSettings({ baseCurrency: event.target.value })}
+                  >
+                    {SUPPORTED_CURRENCIES.map((currency) => (
+                      <option key={currency.code} value={currency.code}>
+                        {currency.code} — {currency.name} ({currency.symbol})
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-xs text-slate-500">
+                    {transactions.length > 0
+                      ? 'The base currency is fixed once transactions exist to preserve historical amounts.'
+                      : 'New expenses will use this as the default currency.'}
+                  </p>
+                </div>
+                <div className="space-y-1">
+                  <div className="flex items-center gap-3">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={isMultiCurrency}
+                      aria-labelledby="multi-currency-label"
+                      disabled={savingSettings}
+                      onClick={() => updateSettings({ multiCurrency: !isMultiCurrency })}
+                      className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ${isMultiCurrency ? 'bg-slate-900' : 'bg-slate-300'}`}
+                    >
+                      <span className={`pointer-events-none inline-block h-5 w-5 rounded-full bg-white shadow transform transition-transform ${isMultiCurrency ? 'translate-x-5' : 'translate-x-0'}`} />
+                    </button>
+                    <span id="multi-currency-label" className="text-sm font-medium">Multi-currency expenses</span>
+                  </div>
+                  <p className="text-xs text-slate-500">Allow new expenses in currencies other than the base.</p>
+                </div>
+                {savingSettings && <p role="status" className="text-xs text-slate-500">Saving settings...</p>}
+                {group.created_by === userId && (
+                  <div className="border-t border-slate-100 pt-4">
+                    <button
+                      type="button"
+                      onClick={handleDeleteGroup}
+                      disabled={deletingGroup}
+                      className="text-sm text-red-700 hover:text-red-900 underline underline-offset-2 disabled:opacity-50"
+                    >
+                      {deletingGroup ? 'Deleting group...' : 'Delete this group and all its data'}
+                    </button>
+                  </div>
+                )}
+              </div>
+            </CollapsibleCard>
+          </aside>
+        </div>
 
-        {/* Delete group */}
-        <div className="mt-8 text-center">
-          <button
-            onClick={handleDeleteGroup}
-            className="text-xs text-red-400 hover:text-red-600 underline"
-          >
-            Delete this group and all its data
-          </button>
+        {counts.expenseCount > 0 && (
+          <CollapsibleCard title="Spending Breakdown" storageKey="spending_breakdown" defaultOpen={false} className="mt-6">
+            <SpendingBreakdown expenses={transactions} baseCurrency={baseCurrency} />
+          </CollapsibleCard>
+        )}
+
+        <div className="mt-6">
+          {activityError ? (
+            <Card>
+              <CardHeader><CardTitle className="text-lg">Activity Log</CardTitle></CardHeader>
+              <CardContent>
+                <p className="text-sm text-slate-600 mb-3">Could not load recent activity.</p>
+                <Button size="sm" variant="outline" onClick={loadData}>Retry activity log</Button>
+              </CardContent>
+            </Card>
+          ) : (
+            <ActivityFeed logs={activityLogs} groupId={groupId} />
+          )}
         </div>
       </main>
 
       {showAddMember && (
         <AddMemberDialog
           groupId={groupId}
+          existingMemberIds={members.map((member) => member.id)}
           onClose={() => setShowAddMember(false)}
           onAdded={loadData}
         />

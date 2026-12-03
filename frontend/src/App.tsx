@@ -1,16 +1,19 @@
+import { lazy, Suspense } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { GoogleOAuthProvider } from '@react-oauth/google';
 import { AuthProvider } from '@/hooks/use-auth';
 import { ProtectedRoute } from '@/components/auth/ProtectedRoute';
+import { LoadingSpinner } from '@/components/ui/loading';
 import Login from './pages/Login';
-import Dashboard from './pages/Dashboard';
-import NewGroup from './pages/NewGroup';
-import GroupDetail from './pages/GroupDetail';
-import NewExpense from './pages/NewExpense';
-import EditExpense from './pages/EditExpense';
-import SettleUp from './pages/SettleUp';
-import EditSettlement from './pages/EditSettlement';
-import ActivityLogs from './pages/ActivityLogs';
+
+const Dashboard = lazy(() => import('./pages/Dashboard'));
+const NewGroup = lazy(() => import('./pages/NewGroup'));
+const GroupDetail = lazy(() => import('./pages/GroupDetail'));
+const NewExpense = lazy(() => import('./pages/NewExpense'));
+const EditExpense = lazy(() => import('./pages/EditExpense'));
+const SettleUp = lazy(() => import('./pages/SettleUp'));
+const EditSettlement = lazy(() => import('./pages/EditSettlement'));
+const ActivityLogs = lazy(() => import('./pages/ActivityLogs'));
 
 const GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID || '';
 
@@ -19,6 +22,7 @@ export default function App() {
     <GoogleOAuthProvider clientId={GOOGLE_CLIENT_ID}>
       <BrowserRouter>
         <AuthProvider>
+          <Suspense fallback={<LoadingSpinner className="min-h-screen" />}>
           <Routes>
             <Route path="/login" element={<Login />} />
             <Route
@@ -88,6 +92,7 @@ export default function App() {
             <Route path="/" element={<Navigate to="/dashboard" replace />} />
             <Route path="*" element={<Navigate to="/dashboard" replace />} />
           </Routes>
+          </Suspense>
         </AuthProvider>
       </BrowserRouter>
     </GoogleOAuthProvider>

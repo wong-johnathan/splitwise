@@ -1,105 +1,73 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState } from 'react';
 import { api, ApiError } from '@/api/client';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-
-interface User {
-  id: number;
-  name: string;
-  email: string;
-}
+import { useMemberSearch } from '@/hooks/use-member-search';
+import MemberSearchResults from '@/components/MemberSearchResults';
 
 interface AddMemberDialogProps {
   groupId: number;
+  existingMemberIds?: number[];
   onClose: () => void;
   onAdded: () => void;
 }
 
-export default function AddMemberDialog({ groupId, onClose, onAdded }: AddMemberDialogProps) {
+export default function AddMemberDialog({ groupId, existingMemberIds = [], onClose, onAdded }: AddMemberDialogProps) {
   const [searchQuery, setSearchQuery] = useState('');
-  const [results, setResults] = useState<User[]>([]);
-  const [searching, setSearching] = useState(false);
-  const [searchError, setSearchError] = useState('');
+  const [addError, setAddError] = useState('');
   const [adding, setAdding] = useState<number | null>(null);
-
-  const search = useCallback(async (q: string) => {
-    setSearching(true);
-    setSearchError('');
-    try {
-      const data = await api.searchUsers(q);
-      setResults(data.users);
-    } catch {
-      setSearchError('Failed to search users');
-    } finally {
-      setSearching(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    const timer = setTimeout(() => search(searchQuery), 300);
-    return () => clearTimeout(timer);
-  }, [searchQuery, search]);
+  const { status, users, retry } = useMemberSearch(searchQuery);
+  const results = users.filter((user) => !existingMemberIds.includes(user.id));
+  const isAdding = adding !== null;
+  const close = () => { if (!isAdding) onClose(); };
 
   const handleAdd = async (userId: number) => {
+    if (isAdding) return;
     setAdding(userId);
+    setAddError('');
     try {
       await api.addGroupMember(groupId, userId);
       onAdded();
       onClose();
     } catch (err) {
-      setSearchError(err instanceof ApiError ? err.message : 'Failed to add member');
+      setAddError(err instanceof ApiError ? err.message : 'Couldn’t add this member. Please try again.');
       setAdding(null);
     }
   };
 
   return (
-    <Dialog open onClose={onClose}>
+    <Dialog open onClose={close}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Add Member</DialogTitle>
+          <p className="text-sm text-gray-500">Find someone with a SplitEasy account to add to this group.</p>
         </DialogHeader>
-
+        <label htmlFor="add-member-search" className="sr-only">Search by name or email</label>
         <Input
+          id="add-member-search"
+          type="search"
           placeholder="Search by name or email..."
           value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
+          onChange={(e) => { setSearchQuery(e.target.value); setAddError(''); }}
+          disabled={isAdding}
           autoFocus
+          autoComplete="off"
         />
-
-        {searchError && <p className="mt-2 text-sm text-red-600">{searchError}</p>}
-
-        <div className="mt-3 space-y-1 max-h-48 overflow-y-auto">
-          {searching ? (
-            <p className="text-sm text-gray-500 py-2 text-center">Searching...</p>
-          ) : results.length === 0 ? (
-            <p className="text-sm text-gray-500 py-2 text-center">
-              {searchQuery ? 'No users found' : 'Type to search users'}
-            </p>
-          ) : (
-            results.map((user) => (
-              <button
-                key={user.id}
-                className="w-full flex items-center justify-between px-3 py-2 rounded-md hover:bg-gray-100 text-left"
-                onClick={() => handleAdd(user.id)}
-                disabled={adding === user.id}
-              >
-                <div>
-                  <p className="text-sm font-medium">{user.name}</p>
-                  <p className="text-xs text-gray-500">{user.email}</p>
-                </div>
-                {adding === user.id && (
-                  <span className="text-xs text-gray-400">Adding...</span>
-                )}
-              </button>
-            ))
-          )}
+        {addError && <p role="alert" className="mt-2 text-sm text-red-700">{addError}</p>}
+        <div className="mt-3">
+          <MemberSearchResults
+            status={status}
+            results={results}
+            onSelect={(user) => handleAdd(user.id)}
+            onRetry={retry}
+            hasExcludedResults={users.length > 0}
+            disabled={isAdding}
+            addingId={adding}
+          />
         </div>
-
         <div className="mt-4 flex justify-end">
-          <Button variant="outline" onClick={onClose}>
-            Cancel
-          </Button>
+          <Button variant="outline" onClick={close} disabled={isAdding}>Cancel</Button>
         </div>
       </DialogContent>
     </Dialog>

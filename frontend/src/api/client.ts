@@ -115,13 +115,13 @@ export const api = {
   getPayments: (groupId: number) =>
     request<{ payments: any[] }>(`/api/payments?groupId=${groupId}`),
 
-  createPayment: (data: { groupId: number; fromUser?: number; toUser: number; amount: number; note?: string; date?: string }) =>
+  createPayment: (data: { groupId: number; fromUser?: number; toUser: number; amount: number; note?: string; date?: string; currency?: string; fxRate?: number }) =>
     request<{ payment: any }>('/api/payments', { method: 'POST', body: JSON.stringify(data) }),
 
   deletePayment: (id: number) =>
     request<{ message: string }>(`/api/payments/${id}`, { method: 'DELETE' }),
 
-  updatePayment: (id: number, data: { amount?: number; note?: string; date?: string }) =>
+  updatePayment: (id: number, data: { amount?: number; note?: string; date?: string; currency?: string; fxRate?: number }) =>
     request<{ payment: any }>(`/api/payments/${id}`, {
       method: 'PUT',
       body: JSON.stringify(data),

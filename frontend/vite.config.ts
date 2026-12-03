@@ -15,7 +15,12 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': {
-        target: 'http://backend:4000',
+        target: process.env.BACKEND_PROXY_TARGET || 'http://backend:4000',
+        changeOrigin: true,
+      },
+      '/ws': {
+        target: process.env.BACKEND_PROXY_TARGET || 'http://backend:4000',
+        ws: true,
         changeOrigin: true,
       },
     },

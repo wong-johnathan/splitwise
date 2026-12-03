@@ -1,7 +1,7 @@
-export function LoadingSpinner({ className }: { className?: string }) {
+export function LoadingSpinner({ className, label = 'Loading' }: { className?: string; label?: string }) {
   return (
-    <div className={`flex items-center justify-center ${className || 'py-8'}`}>
-      <div className="h-8 w-8 animate-spin rounded-full border-4 border-gray-200 border-t-primary" />
+    <div className={`flex items-center justify-center ${className || 'py-8'}`} role="status" aria-label={label}>
+      <div aria-hidden="true" className="h-8 w-8 animate-spin rounded-full border-4 border-gray-200 border-t-primary" />
     </div>
   );
 }

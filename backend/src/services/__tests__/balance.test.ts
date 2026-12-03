@@ -23,6 +23,17 @@ describe('balance service', () => {
       expect(result).toEqual([]);
     });
 
+    it('retains a one-cent debt, including the remainder after matching a larger debt', () => {
+      expect(simplifyDebts([
+        { userId: 1, balance: 0.02 },
+        { userId: 2, balance: -0.01 },
+        { userId: 3, balance: -0.01 },
+      ])).toEqual([
+        { fromUser: 2, toUser: 1, amount: 0.01 },
+        { fromUser: 3, toUser: 1, amount: 0.01 },
+      ]);
+    });
+
     it('should create a single debt for two people', () => {
       const result = simplifyDebts([
         { userId: 1, balance: 50 },

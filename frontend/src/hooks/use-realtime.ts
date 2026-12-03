@@ -1,4 +1,4 @@
-import { useEffect, useRef, useCallback } from 'react';
+import { useEffect, useRef } from 'react';
 
 type WsEvent =
   | { type: 'expense_created'; data: { expenseId: number } }
@@ -19,64 +19,58 @@ export function useGroupRealtime(
   token: string | undefined,
   onEvent: (event: WsEvent) => void
 ) {
-  const wsRef = useRef<WebSocket | null>(null);
-  const retryCountRef = useRef(0);
-  const maxRetries = 10;
   const onEventRef = useRef(onEvent);
-
-  // Keep the callback ref fresh so we don't reconnect when onEvent changes
   onEventRef.current = onEvent;
 
-  const connect = useCallback(() => {
+  useEffect(() => {
     if (!groupId || !token) return;
+    let disposed = false;
+    let socket: WebSocket | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let retryCount = 0;
+    const maxRetries = 10;
 
-    const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-    const host = import.meta.env.VITE_API_URL || window.location.host;
-    // If VITE_API_URL is set (e.g. http://localhost:4000), derive WS URL from it
-    const wsHost = host.replace(/^https?:\/\//, '');
-    const url = `${protocol}://${wsHost}/ws?token=${encodeURIComponent(token)}`;
+    const url = new URL('/ws', import.meta.env.VITE_API_URL || window.location.origin);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    url.searchParams.set('token', token);
 
-    const ws = new WebSocket(url);
-    wsRef.current = ws;
-
-    ws.onopen = () => {
-      retryCountRef.current = 0;
-      // Subscribe to the group
-      ws.send(JSON.stringify({ type: 'subscribe', groupId }));
+    const connect = () => {
+      if (disposed) return;
+      const ws = new WebSocket(url.toString());
+      socket = ws;
+      ws.onopen = () => {
+        if (disposed || socket !== ws) return;
+        retryCount = 0;
+        ws.send(JSON.stringify({ type: 'subscribe', groupId }));
+      };
+      ws.onmessage = (event) => {
+        if (disposed || socket !== ws) return;
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === 'subscribed') return;
+          onEventRef.current(msg as WsEvent);
+        } catch { /* ignore malformed messages */ }
+      };
+      ws.onclose = () => {
+        if (disposed || socket !== ws) return;
+        socket = null;
+        if (retryCount < maxRetries) {
+          const delay = Math.min(1000 * 2 ** retryCount++, 30000);
+          retryTimer = setTimeout(connect, delay);
+        }
+      };
+      ws.onerror = () => ws.close();
     };
+    connect();
 
-    ws.onmessage = (event) => {
-      try {
-        const msg = JSON.parse(event.data);
-        if (msg.type === 'subscribed') return; // acknowledge
-        onEventRef.current(msg as WsEvent);
-      } catch { /* ignore malformed */ }
-    };
-
-    ws.onclose = () => {
-      wsRef.current = null;
-      // Auto-reconnect with exponential backoff
-      if (retryCountRef.current < maxRetries) {
-        const delay = Math.min(1000 * 2 ** retryCountRef.current, 30000);
-        retryCountRef.current += 1;
-        setTimeout(connect, delay);
+    return () => {
+      disposed = true;
+      if (retryTimer !== undefined) clearTimeout(retryTimer);
+      if (socket) {
+        socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;
+        socket.close();
+        socket = null;
       }
-    };
-
-    ws.onerror = () => {
-      ws.close();
     };
   }, [groupId, token]);
-
-  useEffect(() => {
-    connect();
-    return () => {
-      retryCountRef.current = maxRetries; // stop reconnecting
-      if (wsRef.current) {
-        wsRef.current.onclose = null; // prevent reconnect on intentional close
-        wsRef.current.close();
-        wsRef.current = null;
-      }
-    };
-  }, [connect]);
 }
